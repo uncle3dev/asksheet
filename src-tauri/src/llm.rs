@@ -86,7 +86,7 @@ impl Endpoint {
             base: format!("http://127.0.0.1:{port}"),
             // Khoá ngẫu nhiên mỗi lần chạy để trang web hay ứng dụng khác không gọi ké được.
             api_key: uuid::Uuid::new_v4().to_string(),
-            thinking: true,
+            thinking: false,
             // no_proxy: không để proxy công ty chặn kết nối nội bộ.
             client: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
         }

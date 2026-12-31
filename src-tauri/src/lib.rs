@@ -52,7 +52,7 @@ pub fn run() {
                 workbooks: Default::default(),
                 known_files: Default::default(),
                 language: Default::default(),
-                thinking: true.into(),
+                thinking: Default::default(),
                 task: Default::default(),
                 download: Default::default(),
             });

@@ -30,7 +30,7 @@ Place the `.gguf` model file next to the app (or in a `models` subfolder), or ch
 
 ### Thinking mode
 
-By default the AI thinks before it answers, which is slower but more careful. Turn it off under **Settings → AI model** for faster answers.
+The AI can think before it answers, which takes much longer. This is off by default. Turn it on under **Settings → AI model**.
 
 ### Using a different model
 
@@ -71,7 +71,7 @@ To check accuracy against the real model, start `llama-server` on port 8099 with
 ASKSHEET_LLM_PORT=8099 cargo test --manifest-path src-tauri/Cargo.toml live_model -- --ignored --nocapture
 ```
 
-Set `ASKSHEET_THINKING=off` to test with thinking turned off.
+Set `ASKSHEET_THINKING=on` to test with thinking turned on.
 
 ### Project structure
 

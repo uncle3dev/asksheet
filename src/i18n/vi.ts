@@ -99,7 +99,7 @@ export const vi = {
     reset: 'Về cỡ mặc định',
     model: 'Model AI',
     thinking: 'Suy nghĩ trước khi trả lời',
-    thinkingHint: 'AI cân nhắc kỹ hơn nhưng trả lời chậm hơn nhiều. Tắt nếu bạn cần nhanh.',
+    thinkingHint: 'Khi bật, AI cân nhắc kỹ hơn nhưng trả lời chậm hơn nhiều.',
     modelName: 'Tên',
     modelSize: 'Dung lượng',
     modelSource: 'Nguồn tải',

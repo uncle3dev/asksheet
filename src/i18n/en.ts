@@ -97,7 +97,7 @@ export const en: Messages = {
     reset: 'Reset sizes',
     model: 'AI model',
     thinking: 'Think before answering',
-    thinkingHint: 'The AI considers your request more carefully but takes much longer. Turn off for speed.',
+    thinkingHint: 'When on, the AI considers your request more carefully but takes much longer.',
     modelName: 'Name',
     modelSize: 'File size',
     modelSource: 'Downloaded from',

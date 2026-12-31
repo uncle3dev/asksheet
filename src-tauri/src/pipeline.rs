@@ -444,10 +444,10 @@ mod tests {
         assert_eq!(result.await.unwrap().unwrap_err().code, "cancelled");
     }
 
-    /// `ASKSHEET_THINKING=off` để chấm lúc tắt suy nghĩ.
+    /// `ASKSHEET_THINKING=on` để chấm lúc bật suy nghĩ.
     fn live_endpoint(port: u16) -> llm::Endpoint {
         let mut endpoint = llm::Endpoint::new(port);
-        endpoint.thinking = std::env::var("ASKSHEET_THINKING").as_deref() != Ok("off");
+        endpoint.thinking = std::env::var("ASKSHEET_THINKING").as_deref() == Ok("on");
         endpoint
     }
 
