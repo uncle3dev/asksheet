@@ -112,6 +112,15 @@ Every push to `main` runs the tests, builds the Windows installers, then creates
 
 The version is the `<major>.<minor>` from `package.json` plus the workflow run number, for example `v0.1.27`. To move to `0.2.x`, change `version` in `package.json`. To push without releasing, add `[skip ci]` to the commit message.
 
+## License
+
+AskSheet is source-available under the [MIT License with the Commons Clause](LICENSE).
+
+- **You can** use, fork, modify and share it for free, including inside a company, as long as you keep the license notice.
+- **You cannot** sell it, or sell a product or service whose value comes mainly from it.
+
+The components below keep their own licenses.
+
 ## Third-party components
 
 The installers include `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT, license text included). The AI model is Google's [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it) (Apache 2.0). The app downloads the [Q4_K_M version](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) (4.98 GB) published by Unsloth on Hugging Face; it is not included in the installers.
