@@ -1,4 +1,8 @@
-# AskSheet
+<p align="center">
+  <img src="src-tauri/app-icon.svg" width="140" alt="AskSheet icon">
+</p>
+
+<h1 align="center">AskSheet</h1>
 
 A desktop app that answers questions about your Excel and CSV files in Vietnamese or English, running entirely on your own computer. Drop in a file, type what you need, and get a new Excel file back. The original file is never modified.
 
@@ -6,7 +10,17 @@ A desktop app that answers questions about your Excel and CSV files in Vietnames
 - **One installer:** `llama-server` and the libraries it needs are bundled. No Python, Node.js or Ollama required.
 - **Works offline:** the AI model (Gemma 4 E4B, 5 GB) is downloaded once on first launch. The download resumes if interrupted and is verified with SHA-256.
 
+![AskSheet answering "Total revenue in December by branch" with a table, a new Excel file and the SQL it ran](docs/images/answer.png)
+
 The interface is available in Vietnamese (default) and English. Switch in **Settings** (**Cài đặt**), or at the top of the setup screen on first launch.
+
+## Screenshots
+
+The files shown contain made-up data.
+
+| Start with a file | Ask for an analysis |
+| --- | --- |
+| ![Start screen with a file selected and sample requests](docs/images/start.png) | ![Analysis tables by measure, branch and product](docs/images/analysis.png) |
 
 ## Download
 
@@ -14,15 +28,13 @@ Get the latest version from the [Releases page](https://github.com/uncle3dev/ask
 
 | Platform | File |
 | --- | --- |
-| macOS 13.3+ (Apple Silicon) | `AskSheet_<version>_aarch64.dmg` |
 | Windows 10/11 (64-bit) | `AskSheet_<version>_x64-setup.exe` or `.msi` |
 
 16 GB of RAM is recommended.
 
-The installers are not signed with a paid certificate, so the system warns you the first time:
+There is no ready-made macOS installer. On a Mac with Apple silicon, [build the app from source](#development).
 
-- **macOS:** open the app, click **Done**, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
-- **Windows:** click **More info → Run anyway**.
+The installers are not signed with a paid certificate, so Windows warns you the first time. Click **More info → Run anyway**.
 
 ### Computers without internet access
 
@@ -91,12 +103,12 @@ src-tauri/
   src/pipeline.rs       Question → SQL → one automatic repair → new file
   src/commands.rs       Commands called by the interface
 scripts/fetch-sidecar.mjs    Downloads llama-server (pinned version and SHA-256)
-.github/workflows/build.yml  Tests, builds for macOS and Windows, tag and release
+.github/workflows/build.yml  Tests, builds for Windows, tag and release
 ```
 
 ## Releases
 
-Every push to `main` runs the tests, builds the macOS and Windows installers, then creates a tag and a public release. If either platform fails, nothing is released. Pull requests are only tested and built.
+Every push to `main` runs the tests, builds the Windows installers, then creates a tag and a public release. If any step fails, nothing is released. Pull requests are only tested and built.
 
 The version is the `<major>.<minor>` from `package.json` plus the workflow run number, for example `v0.1.27`. To move to `0.2.x`, change `version` in `package.json`. To push without releasing, add `[skip ci]` to the commit message.
 
