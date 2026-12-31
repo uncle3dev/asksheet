@@ -112,6 +112,8 @@ Every push to `main` runs the tests, builds the Windows installers, then creates
 
 The version is the `<major>.<minor>` from `package.json` plus the workflow run number, for example `v0.1.27`. To move to `0.2.x`, change `version` in `package.json`. To push without releasing, add `[skip ci]` to the commit message.
 
+The release notes list every commit since the previous release, so write commit titles that make sense to users.
+
 ## License
 
 AskSheet is source-available under the [MIT License with the Commons Clause](LICENSE).
