@@ -80,7 +80,7 @@ async fn analyze(
     let Some(analysis) = computed else { return Ok(None) };
 
     progress(Step::Commenting);
-    let messages = llm::comment_messages(&analysis.prompt(), question, workbook.language);
+    let messages = llm::comment_messages(&analysis.prompt(), question, analysis.has_blanks(), workbook.language);
     let comments = match ask(assistant, &messages, cancel).await {
         Ok(reply) => analysis.trusted_comments(&reply),
         Err(error) if error.code == "cancelled" => return Err(error),
@@ -551,6 +551,27 @@ mod tests {
         let analysis = run(db.clone(), question, &[], &endpoint, dir.path(), &CancellationToken::new(), |_| {}).await;
         println!("[xem] {question}\n{:#?}\n", analysis.map(|a| a.comments));
         assert!(wrong.is_empty(), "sai: {wrong:?}");
+    }
+
+    /// File điền đủ: nhận xét của AI không được nhắc tới ô trống.
+    #[tokio::test]
+    #[ignore = "cần llama-server đang chạy"]
+    async fn live_model_comments_without_blanks() {
+        let port = std::env::var("ASKSHEET_LLM_PORT").expect("ASKSHEET_LLM_PORT").parse().unwrap();
+        let endpoint = live_endpoint(port);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales.csv");
+        let rows = (0..60).map(|i| format!("2026-{}-05,{},{}\n", 10 + i % 3, ["North", "South", "East"][i * i % 7 % 3], 100 + i * 7));
+        std::fs::write(&path, format!("Date,Branch,Revenue\n{}", rows.collect::<String>())).unwrap();
+        for (language, question) in [(Language::En, "Analyze the revenue for me"), (Language::Vi, "phân tích doanh thu giúp tôi")] {
+            let db = WorkbookDb::load(&path, language).unwrap();
+            let analysis = analysis::compute(&db, question).unwrap().unwrap();
+            let messages = llm::comment_messages(&analysis.prompt(), question, analysis.has_blanks(), language);
+            let reply = ask(&endpoint, &messages, &CancellationToken::new()).await.unwrap();
+            println!("[xem] {question}\n{reply}\n");
+            assert!(!crate::text::mentions_blanks(&reply));
+            assert!(analysis.trusted_comments(&reply).len() >= 3);
+        }
     }
 
     /// Câu nối tiếp phải giữ ý cũ; câu độc lập không được dính điều kiện cũ.

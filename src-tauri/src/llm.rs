@@ -52,7 +52,7 @@ fn system_prompt(language: Language) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct Message {
     role: &'static str,
-    content: String,
+    pub(crate) content: String,
 }
 
 /// Câu đã hỏi trước đó trong cùng đoạn chat, trên cùng file.
@@ -197,7 +197,6 @@ Quy tắc:
 - Mỗi nhận xét là một dòng bắt đầu bằng "- ", gồm một câu ngắn nêu rõ ý nghĩa của con số (ai dẫn đầu, ai thấp, chênh lệch, tập trung, tăng giảm, điểm cần chú ý).
 - Chỉ dùng các con số có sẵn, chép nguyên định dạng. Không tự tính thêm số mới, không làm tròn.
 - Không đoán nguyên nhân khi số liệu không cho biết.
-- Nhóm "(Trống)" là các dòng chưa điền dữ liệu, cần nhắc người dùng kiểm tra.
 - Ưu tiên điều người dùng hỏi. Không viết tiêu đề hay lời mở đầu."#;
 
 const COMMENT_PROMPT_EN: &str = r#"You are a data analyst writing for a manager who is not technical. Based on the figures provided, write 4 to 6 comments in plain, natural English.
@@ -208,13 +207,18 @@ Rules:
 - Use only the figures provided and copy their format exactly. Do not calculate new figures and do not round.
 - Write months exactly as given, e.g. 12/2026, never as a month name.
 - Do not guess causes the figures do not show.
-- The "(Blank)" group is rows with missing data; remind the reader to check them.
 - Put what the reader asked about first. No heading or introduction."#;
 
-pub fn comment_messages(numbers: &str, question: &str, language: Language) -> Vec<Message> {
+/// `has_blanks`: chỉ dặn về nhóm trống khi số liệu có nhóm đó, nếu không AI sẽ nhắc tới dữ liệu không tồn tại.
+pub fn comment_messages(numbers: &str, question: &str, has_blanks: bool, language: Language) -> Vec<Message> {
+    let blanks = match (has_blanks, language) {
+        (false, _) => "",
+        (true, Language::Vi) => "Lưu ý: nhóm \"(Trống)\" là các dòng chưa điền dữ liệu, cần nhắc người dùng kiểm tra.\n",
+        (true, Language::En) => "Note: the \"(Blank)\" group is rows with missing data; remind the reader to check them.\n",
+    };
     let content = language.pick(
-        format!("Số liệu:\n{numbers}\nYêu cầu: {question}"),
-        format!("Figures:\n{numbers}\nRequest: {question}"),
+        format!("Số liệu:\n{numbers}\n{blanks}Yêu cầu: {question}"),
+        format!("Figures:\n{numbers}\n{blanks}Request: {question}"),
     );
     let system = language.pick(COMMENT_PROMPT, COMMENT_PROMPT_EN);
     vec![Message { role: "system", content: system.into() }, Message { role: "user", content }]

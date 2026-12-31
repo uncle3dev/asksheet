@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::{
     db::{Cell, ColumnRole, QueryOutput, Table, WorkbookDb},
     error::Result,
-    text::{fold, Language},
+    text::{fold, mentions_blanks, Language},
 };
 
 const MAX_MEASURES: usize = 4;
@@ -176,17 +176,26 @@ impl Analysis {
         out
     }
 
-    /// Giữ các gạch đầu dòng mà mọi con số đều có trong số liệu đã tính.
+    /// Có dòng chưa điền ở cột dùng để chia nhóm.
+    pub fn has_blanks(&self) -> bool {
+        let empty = Cell::Text(empty_group(self.language).into());
+        self.sections.iter().any(|section| section.output.rows.iter().any(|row| row[0] == empty))
+    }
+
+    /// Giữ các gạch đầu dòng mà mọi con số đều có trong số liệu đã tính, và không nhắc tới ô trống khi không có.
     pub fn trusted_comments(&self, reply: &str) -> Vec<String> {
         let source = self.prompt();
         let known: HashSet<String> = numbers(&source).collect();
+        let has_blanks = self.has_blanks() || mentions_blanks(&source);
         let comments: Vec<String> = reply
             .lines()
             .filter_map(|line| {
                 let line = line.trim();
                 let text = line.strip_prefix(['-', '*', '•']).map(str::trim)?;
                 let text = text.replace("**", "");
-                let supported = numbers(&text).all(|n| known.contains(&n)) && periods_match(&text, &source);
+                let supported = numbers(&text).all(|n| known.contains(&n))
+                    && periods_match(&text, &source)
+                    && (has_blanks || !mentions_blanks(&text));
                 (!text.is_empty() && supported).then_some(text)
             })
             .take(7)
@@ -466,6 +475,30 @@ mod tests {
         let reply = "Nhận xét:\n- Hà Nội dẫn đầu với **45,5%**.\n- Đà Nẵng đạt 777.000.\n- Tổng là 1.200.000, khá tốt.";
         assert_eq!(analysis.trusted_comments(reply), ["Hà Nội dẫn đầu với 45,5%.", "Tổng là 1.200.000, khá tốt."]);
         assert_eq!(analysis.trusted_comments("- Bịa 999"), analysis.facts);
+    }
+
+    /// Trước đây AI luôn được dặn về nhóm trống nên nhắc tới nó cả khi file điền đủ.
+    #[test]
+    fn mentions_blank_group_only_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales.csv");
+        let rows = "Branch,Revenue\nNorth,100\nSouth,250\nNorth,300\nSouth,50\n";
+        for (extra, has_blanks) in [("", false), (",70\n", true)] {
+            std::fs::write(&path, format!("{rows}{extra}")).unwrap();
+            for (language, comment) in [
+                (Language::En, "The \"(Blank)\" group needs checking."),
+                (Language::Vi, "Nhóm \"(Trống)\" cần kiểm tra lại."),
+            ] {
+                let db = WorkbookDb::load(&path, language).unwrap();
+                let analysis = compute(&db, "analyze the revenue").unwrap().unwrap();
+                assert_eq!(analysis.has_blanks(), has_blanks);
+                let messages = crate::llm::comment_messages(&analysis.prompt(), "x", has_blanks, language);
+                assert_eq!(messages.iter().any(|m| mentions_blanks(&m.content)), has_blanks);
+                let kept = analysis.trusted_comments(&format!("- North 400.\n- {comment}"));
+                assert_eq!(kept.iter().any(|c| c == comment), has_blanks);
+                assert!(kept.iter().any(|c| c == "North 400."));
+            }
+        }
     }
 
     #[test]
