@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Giao diện chỉ được mở hộp thoại chọn file và gửi thông báo. Đọc/ghi file và chạy llama-server đều nằm ở Rust nên không cấp quyền fs/shell cho webview.",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:webview:allow-set-webview-zoom", "dialog:allow-open", "notification:default"]
+}

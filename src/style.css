@@ -1,0 +1,88 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace;
+  /* Cỡ chữ nhân theo Cài đặt; khoảng cách giữ nguyên. */
+  --text-xs: calc(0.75rem * var(--text-scale));
+  --text-sm: calc(0.875rem * var(--text-scale));
+  --text-lg: calc(1.125rem * var(--text-scale));
+  --text-xl: calc(1.25rem * var(--text-scale));
+  --text-2xl: calc(1.5rem * var(--text-scale));
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-brand: var(--brand);
+  --color-brand-ink: var(--brand-ink);
+  --color-brand-soft: var(--brand-soft);
+  --color-danger: var(--danger);
+  --color-warn: var(--warn);
+}
+
+:root {
+  color-scheme: light dark;
+  --text-scale: 1;
+  --page: #f7f9f8;
+  --surface: #ffffff;
+  --sunken: #eef2f0;
+  --line: #dbe3df;
+  --ink: #17231d;
+  --muted: #5a6b63;
+  --brand: #17694a;
+  --brand-ink: #ffffff;
+  --brand-soft: #e2f0e8;
+  --danger: #b3372b;
+  --warn: #8a5a00;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #121815;
+    --surface: #1b2320;
+    --sunken: #232d29;
+    --line: #34413b;
+    --ink: #e8efeb;
+    --muted: #9db0a7;
+    --brand: #5cc295;
+    --brand-ink: #0c1f16;
+    --brand-soft: #1f3a2e;
+    --danger: #f08b7f;
+    --warn: #e6b659;
+  }
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  background: var(--page);
+  color: var(--ink);
+  font-size: calc(15px * var(--text-scale));
+  user-select: none;
+  cursor: default;
+}
+
+button:not(:disabled),
+summary {
+  cursor: pointer;
+}
+
+:focus-visible:not(textarea) {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}

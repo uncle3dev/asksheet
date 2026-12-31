@@ -1,0 +1,133 @@
+# Push lên main: test, build cả macOS và Windows rồi tự tạo tag + Release.
+# Pull request: chỉ test và build thử, không phát hành.
+name: Build và phát hành
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Mỗi lần push lên main phải ra một bản riêng nên không huỷ lẫn nhau; chỉ huỷ bản cũ của cùng một PR.
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # 0.1.0 trong package.json + lần chạy thứ 27 → 0.1.27. Muốn lên 0.2.x thì sửa package.json.
+  version:
+    name: Số phiên bản
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          base=$(jq -r '.version | split(".")[:2] | join(".")' package.json)
+          echo "version=$base.$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon)
+            os: macos-15
+            target: aarch64-apple-darwin
+            files: |
+              src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          - name: Windows (64-bit)
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            files: |
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # DuckDB biên dịch từ mã nguồn khá lâu, cache lại cho các lần sau.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      # Tauri lấy số phiên bản của bộ cài từ package.json.
+      - name: Ghi số phiên bản
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
+
+      # Tải llama-server đã ghim phiên bản + SHA256, kèm thư viện Metal/Vulkan và VC++ Runtime.
+      - name: Tải llama-server
+        run: npm run sidecar -- ${{ matrix.target }}
+
+      - name: Kiểm thử giao diện
+        run: npm test
+
+      - name: Build bộ cài
+        run: npm run tauri -- build --target ${{ matrix.target }}
+
+      # Dùng lại DuckDB vừa biên dịch ở bước trên.
+      - name: Kiểm thử backend
+        run: cargo test --release --locked --target ${{ matrix.target }} --manifest-path src-tauri/Cargo.toml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AskSheet-${{ matrix.target }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  # Chỉ chạy khi cả hai bản đều build và test thành công, nên không có Release thiếu bộ cài.
+  release:
+    name: Tạo tag và Release
+    if: github.event_name == 'push'
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Phát hành
+        run: |
+          # Chạy lại một lần build cũ thì cập nhật Release đã có thay vì báo lỗi trùng tag.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "AskSheet $TAG" \
+              --notes-file .github/release-notes.md --generate-notes
+          fi

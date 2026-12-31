@@ -1,0 +1,4 @@
+# Cùng giá trị với minimumSystemVersion trong tauri.macos.conf.json. Nếu khác nhau,
+# `cargo test` và `tauri build` sẽ thay phiên bắt DuckDB biên dịch lại từ đầu.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.3"

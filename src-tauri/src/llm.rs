@@ -1,0 +1,296 @@
+//! Soạn prompt, gọi `llama-server` và tách câu SQL khỏi câu trả lời.
+
+use std::{future::Future, time::Duration};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::{AppError, Result},
+    text::{mentions_blanks, mentions_relative_time, Language},
+};
+
+/// AI trả về dòng này khi file không có dữ liệu để trả lời.
+const REFUSAL: &str = "KHONG_THE:";
+
+const SYSTEM_PROMPT: &str = r#"Bạn là chuyên gia viết SQL DuckDB cho người dùng Excel Việt Nam. Người dùng hỏi bằng {ASKED_IN}, có thể không dấu hoặc viết tắt (vd: "dthu" = doanh thu, "cn" = chi nhánh, "sl" = số lượng, "t12" = tháng 12, "kh" = khách hàng).
+
+Trả về DUY NHẤT một câu SELECT hợp lệ của DuckDB, không giải thích, không markdown.
+
+Quy tắc:
+- Chỉ dùng đúng tên bảng và tên cột trong phần cấu trúc (tên không dấu ở đầu dòng). Phần trong ngoặc kép sau dấu -- là tên gốc để hiểu nghĩa.
+- Cột tính toán phải có tên {TITLE_RULE}. Cột lấy nguyên thì không đặt lại tên.
+- Lọc theo chữ thì dùng hàm có sẵn, không phân biệt hoa thường và dấu: bang(cot, 'giá trị') khi so khớp cả ô (mã, SKU, tên đầy đủ); chua(cot, 'một phần') khi chỉ cần có chứa.
+- Ngày tháng: month(cot) = 12, year(cot) = 2026. Người dùng không nói năm thì không lọc theo năm.
+- Không tự thêm điều kiện lọc mà người dùng không yêu cầu.
+- "theo X", "từng X", "by X" nghĩa là GROUP BY cột X và trả về cả cột X.
+- Lọc hoặc xếp hạng theo một con số (vd: tổng trên 10 triệu, cao nhất) thì trả về cả con số đó.
+- Chỉ JOIN bảng khác khi cần cột của bảng đó, và luôn dùng LEFT JOIN để không mất dòng.
+- VLOOKUP/XLOOKUP tương ứng LEFT JOIN; SUMIFS/COUNTIF tương ứng SUM/COUNT kèm WHERE; PivotTable tương ứng GROUP BY.
+- Người dùng muốn sửa, thêm cột hoặc xoá dòng thì viết SELECT trả về toàn bộ bảng sau khi thay đổi, vd: SELECT *, gia * so_luong AS "{NEW_COLUMN}" FROM ban_hang.
+- Giữ thứ tự hợp lý bằng ORDER BY khi tổng hợp hoặc xếp hạng.
+- Yêu cầu chung chung ("phân tích file", "xem tổng quan", "báo cáo giúp tôi") thì trả về bảng tổng hợp hữu ích nhất: GROUP BY cột phân loại chính (chi nhánh, nhóm hàng, tháng...) kèm COUNT(*) và SUM các cột số quan trọng.
+- Chỉ tiêu hoặc đối tượng được hỏi (lợi nhuận, nhân viên, chi phí...) mà không có cột tương ứng và cũng không tính được từ các cột có sẵn thì KHÔNG được lấy cột khác thay thế rồi đặt tên cho giống (vd: lấy doanh thu rồi gọi là "Tổng chi phí"). Khi đó, hoặc khi file hoàn toàn không có dữ liệu để trả lời, trả về một dòng: KHONG_THE: {REASON}"#;
+
+fn system_prompt(language: Language) -> String {
+    let title_rule = language.pick(
+        r#"tiếng Việt có dấu trong ngoặc kép, vd: SUM(doanh_thu) AS "Tổng doanh thu""#,
+        r#"tiếng Anh trong ngoặc kép, vd: SUM(doanh_thu) AS "Total revenue""#,
+    );
+    SYSTEM_PROMPT
+        .replace("{ASKED_IN}", language.pick("tiếng Việt", "tiếng Anh hoặc tiếng Việt"))
+        .replace("{TITLE_RULE}", title_rule)
+        .replace("{NEW_COLUMN}", language.pick("Thành tiền", "Amount"))
+        .replace(
+            "{REASON}",
+            language.pick(
+                "<lý do ngắn bằng tiếng Việt>",
+                "<short reason, always written in English, e.g. The file has no profit column>",
+            ),
+        )
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Message {
+    role: &'static str,
+    content: String,
+}
+
+/// Câu đã hỏi trước đó trong cùng đoạn chat, trên cùng file.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Previous {
+    pub question: String,
+    pub sql: String,
+}
+
+/// Tách ra trait để kiểm thử luồng xử lý mà không cần model thật.
+pub trait Assistant: Sync {
+    fn complete(&self, messages: &[Message]) -> impl Future<Output = Result<String>> + Send;
+}
+
+/// Giới hạn phần suy nghĩ để một câu hỏi không chạy mãi; truyền cho llama-server khi khởi động.
+pub const THINKING_TOKENS: &str = "1024";
+const MAX_ANSWER_TOKENS: u32 = 1024;
+
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    base: String,
+    pub api_key: String,
+    /// Cho model suy nghĩ trước khi trả lời: kỹ hơn nhưng chậm hơn.
+    pub thinking: bool,
+    client: reqwest::Client,
+}
+
+impl Endpoint {
+    pub fn new(port: u16) -> Self {
+        Self {
+            base: format!("http://127.0.0.1:{port}"),
+            // Khoá ngẫu nhiên mỗi lần chạy để trang web hay ứng dụng khác không gọi ké được.
+            api_key: uuid::Uuid::new_v4().to_string(),
+            thinking: true,
+            // no_proxy: không để proxy công ty chặn kết nối nội bộ.
+            client: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
+        }
+    }
+
+    pub async fn is_healthy(&self) -> bool {
+        let request = self.client.get(format!("{}/health", self.base)).timeout(Duration::from_secs(3));
+        request.send().await.is_ok_and(|response| response.status().is_success())
+    }
+}
+
+impl Assistant for Endpoint {
+    async fn complete(&self, messages: &[Message]) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Completion {
+            choices: Vec<Choice>,
+        }
+        #[derive(Deserialize)]
+        struct Choice {
+            message: Reply,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            content: Option<String>,
+        }
+
+        let failed = |e: reqwest::Error| AppError::new("llm_failed").detail(e);
+        let response = self
+            .client
+            .post(format!("{}/v1/chat/completions", self.base))
+            .bearer_auth(&self.api_key)
+            .timeout(Duration::from_secs(600))
+            .json(&serde_json::json!({
+                "messages": messages,
+                "temperature": 0,
+                "max_tokens": MAX_ANSWER_TOKENS * if self.thinking { 2 } else { 1 },
+                "chat_template_kwargs": { "enable_thinking": self.thinking },
+            }))
+            .send()
+            .await
+            .map_err(failed)?;
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let code = if body.contains("exceed_context_size") { "prompt_too_long" } else { "llm_failed" };
+            return Err(AppError::new(code).detail(body));
+        }
+        let completion: Completion = response.json().await.map_err(failed)?;
+        let content = completion.choices.into_iter().next().and_then(|choice| choice.message.content);
+        content.map(|text| answer_only(&text)).ok_or_else(|| AppError::new("llm_failed").detail("The model returned no reply"))
+    }
+}
+
+/// Model có suy luận viết phần nháp trong <think>...</think>; chỉ lấy câu trả lời phía sau.
+fn answer_only(reply: &str) -> String {
+    reply.rsplit("</think>").next().unwrap_or(reply).trim().to_string()
+}
+
+const MAX_PREVIOUS: usize = 2;
+/// Câu SQL dài bất thường thì bỏ qua để chừa chỗ cho cấu trúc file.
+const MAX_PREVIOUS_CHARS: usize = 1500;
+
+fn previous_prompt(previous: &[Previous]) -> String {
+    let recent: String = previous[previous.len().saturating_sub(MAX_PREVIOUS)..]
+        .iter()
+        .filter(|p| p.question.chars().count() + p.sql.chars().count() <= MAX_PREVIOUS_CHARS)
+        .map(|p| format!("Yêu cầu trước: {}\nSQL đã chạy:\n{}\n\n", p.question, p.sql))
+        .collect();
+    if recent.is_empty() {
+        return recent;
+    }
+    format!(
+        "Các yêu cầu trước trong đoạn chat, từ cũ đến mới:\n{recent}\
+         Nếu yêu cầu mới nói tiếp ý trước (vd: \"cho thêm nhân viên\", \"chỉ tháng 12\", \"sắp xếp lại\") thì sửa từ SQL gần nhất, \
+         giữ nguyên các phần không được nhắc tới. Nếu yêu cầu mới đã đủ ý thì viết SQL mới, \
+         không mang theo điều kiện lọc hay cột của yêu cầu trước.\n\n"
+    )
+}
+
+pub fn question_messages(
+    schema: &str,
+    question: &str,
+    previous: &[Previous],
+    today: chrono::NaiveDate,
+    language: Language,
+) -> Vec<Message> {
+    // Có sẵn ngày hôm nay thì model hay tự ý lọc theo ngày đó, nên chỉ đưa vào khi cần.
+    let today = if mentions_relative_time(question) {
+        format!("Hôm nay: {}\n\n", today.format("%Y-%m-%d"))
+    } else {
+        String::new()
+    };
+    // Dặn chung cho mọi câu thì model tự bỏ dòng trống cả khi không ai yêu cầu, làm tổng bị thiếu.
+    let blanks = if mentions_blanks(question) || previous.iter().any(|p| mentions_blanks(&p.question)) {
+        "Nếu yêu cầu bỏ dòng trống thì thêm IS NOT NULL cho cột dùng để chia nhóm và cột được tính."
+    } else {
+        "Không thêm điều kiện IS NOT NULL: dòng để trống vẫn phải được tính, nếu không tổng sẽ thiếu."
+    };
+    let content = format!(
+        "{today}Cấu trúc dữ liệu:\n{schema}{}Lưu ý: {blanks}\n\nYêu cầu mới: {question}",
+        previous_prompt(previous)
+    );
+    vec![Message { role: "system", content: system_prompt(language) }, Message { role: "user", content }]
+}
+
+const COMMENT_PROMPT: &str = r#"Bạn là chuyên viên phân tích dữ liệu, viết cho người quản lý không rành kỹ thuật. Dựa vào số liệu được cung cấp, viết 4 đến 6 nhận xét bằng tiếng Việt tự nhiên.
+
+Quy tắc:
+- Mỗi nhận xét là một dòng bắt đầu bằng "- ", gồm một câu ngắn nêu rõ ý nghĩa của con số (ai dẫn đầu, ai thấp, chênh lệch, tập trung, tăng giảm, điểm cần chú ý).
+- Chỉ dùng các con số có sẵn, chép nguyên định dạng. Không tự tính thêm số mới, không làm tròn.
+- Không đoán nguyên nhân khi số liệu không cho biết.
+- Nhóm "(Trống)" là các dòng chưa điền dữ liệu, cần nhắc người dùng kiểm tra.
+- Ưu tiên điều người dùng hỏi. Không viết tiêu đề hay lời mở đầu."#;
+
+const COMMENT_PROMPT_EN: &str = r#"You are a data analyst writing for a manager who is not technical. Based on the figures provided, write 4 to 6 comments in plain, natural English.
+
+Rules:
+- Write every comment in English, even if the request or the column names are in Vietnamese. Keep names from the data exactly as they are.
+- Each comment is one line starting with "- ": one short sentence saying what the figure means (who leads, who is behind, gaps, concentration, growth or decline, what needs attention).
+- Use only the figures provided and copy their format exactly. Do not calculate new figures and do not round.
+- Write months exactly as given, e.g. 12/2026, never as a month name.
+- Do not guess causes the figures do not show.
+- The "(Blank)" group is rows with missing data; remind the reader to check them.
+- Put what the reader asked about first. No heading or introduction."#;
+
+pub fn comment_messages(numbers: &str, question: &str, language: Language) -> Vec<Message> {
+    let content = language.pick(
+        format!("Số liệu:\n{numbers}\nYêu cầu: {question}"),
+        format!("Figures:\n{numbers}\nRequest: {question}"),
+    );
+    let system = language.pick(COMMENT_PROMPT, COMMENT_PROMPT_EN);
+    vec![Message { role: "system", content: system.into() }, Message { role: "user", content }]
+}
+
+pub fn repair_messages(mut messages: Vec<Message>, sql: &str, error: &str) -> Vec<Message> {
+    messages.push(Message { role: "assistant", content: sql.into() });
+    messages.push(Message {
+        role: "user",
+        content: format!("DuckDB báo lỗi:\n{error}\n\nSửa lại và chỉ trả về một câu SELECT đúng."),
+    });
+    messages
+}
+
+pub fn extract_sql(reply: &str) -> Result<String> {
+    if let Some((_, reason)) = reply.split_once(REFUSAL) {
+        let reason = reason.lines().next().unwrap_or_default().trim().trim_matches('`');
+        return Err(AppError::new("cannot_answer").param("reason", reason));
+    }
+    let body = match reply.split_once("```") {
+        Some((_, rest)) => {
+            let block = rest.split("```").next().unwrap_or(rest);
+            let language = ["sql", "SQL", "duckdb"].iter().find_map(|tag| block.strip_prefix(tag));
+            language.unwrap_or(block)
+        }
+        None => reply,
+    };
+    let sql = body.trim().trim_end_matches(';').trim();
+    if sql.is_empty() {
+        return Err(AppError::new("llm_failed").detail("The model returned no SQL"));
+    }
+    Ok(sql.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_sql_from_common_reply_shapes() {
+        assert_eq!(extract_sql("SELECT 1;").unwrap(), "SELECT 1");
+        assert_eq!(extract_sql("Đây là SQL:\n```sql\nSELECT 1;\n```\nXong").unwrap(), "SELECT 1");
+        assert_eq!(extract_sql("```\nSELECT ';'\n```").unwrap(), "SELECT ';'");
+        assert_eq!(extract_sql(" ").unwrap_err().code, "llm_failed");
+    }
+
+    #[test]
+    fn previous_prompt_keeps_only_recent_short_turns() {
+        let turn = |question: &str, sql: &str| Previous { question: question.into(), sql: sql.into() };
+        assert_eq!(previous_prompt(&[]), "");
+        assert_eq!(previous_prompt(&[turn("dài", &"x".repeat(2000))]), "");
+        let prompt = previous_prompt(&[turn("câu 1", "SELECT 1"), turn("câu 2", "SELECT 2"), turn("câu 3", "SELECT 3")]);
+        assert!(!prompt.contains("câu 1"));
+        assert!(prompt.find("câu 2") < prompt.find("câu 3"));
+        assert!(prompt.contains("SELECT 3"));
+    }
+
+    #[test]
+    fn drops_reasoning_from_other_models() {
+        assert_eq!(answer_only("<think>\n- nháp\nSELECT 0\n</think>\n\nSELECT 1"), "SELECT 1");
+        assert_eq!(answer_only("SELECT 1"), "SELECT 1");
+    }
+
+    #[test]
+    fn system_prompt_follows_language() {
+        for language in [Language::Vi, Language::En] {
+            assert!(!system_prompt(language).contains(['{', '}']));
+        }
+        assert!(system_prompt(Language::Vi).contains("AS \"Tổng doanh thu\"."));
+        assert!(system_prompt(Language::En).contains("KHONG_THE: <short reason, always written in English"));
+    }
+
+    #[test]
+    fn passes_on_refusal_reason() {
+        let error = extract_sql("KHONG_THE: File không có cột lợi nhuận").unwrap_err();
+        assert_eq!(error.code, "cannot_answer");
+        assert_eq!(error.params["reason"], "File không có cột lợi nhuận");
+    }
+}

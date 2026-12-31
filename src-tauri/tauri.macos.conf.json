@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "macOS": {
+      "minimumSystemVersion": "13.3",
+      "signingIdentity": "-",
+      "entitlements": "Entitlements.plist",
+      "frameworks": [
+        "binaries/macos/libggml-base.1.dylib",
+        "binaries/macos/libggml-blas.1.dylib",
+        "binaries/macos/libggml-cpu.1.dylib",
+        "binaries/macos/libggml-metal.1.dylib",
+        "binaries/macos/libggml-rpc.1.dylib",
+        "binaries/macos/libggml.1.dylib",
+        "binaries/macos/libllama-common.1.dylib",
+        "binaries/macos/libllama-server-impl.dylib",
+        "binaries/macos/libllama.1.dylib",
+        "binaries/macos/libmtmd.1.dylib"
+      ]
+    }
+  }
+}

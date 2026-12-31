@@ -1,0 +1,6 @@
+/target/
+/gen/schemas/
+# llama-server và thư viện đi kèm: tải bằng `npm run sidecar`
+/binaries/
+*.gguf
+*.gguf.part
