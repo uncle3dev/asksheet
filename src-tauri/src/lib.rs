@@ -61,6 +61,7 @@ pub fn run() {
                 thinking: Default::default(),
                 task: Default::default(),
                 download: Default::default(),
+                warming: Default::default(),
             });
             Ok(())
         })

@@ -21,4 +21,9 @@ else
   echo "First release."
 fi
 echo
+# Số đo chỉ đúng với bản vừa đo, nên bản nào sửa file này thì mới kèm vào.
+if [[ -n $previous ]] && ! git diff --quiet "$previous" "$commit" -- .github/benchmark.md; then
+  git show "$commit:.github/benchmark.md"
+  echo
+fi
 cat .github/release-notes.md

@@ -126,6 +126,18 @@ impl Engine {
         Ok(speed)
     }
 
+    /// Gọi khi AI vừa trả lỗi: GPU hỏng mà tiến trình còn sống thì tắt nó đi để `supervise` chạy lại bằng CPU.
+    pub async fn recover(&self) {
+        let current = self.lock().as_ref().map(|r| (r.child.id(), r.endpoint.clone(), r.compute));
+        let Some((pid, endpoint, Compute::Auto)) = current else { return };
+        if self.status() != Status::Ready || endpoint.can_answer().await {
+            return;
+        }
+        if let Some(running) = self.lock().as_mut().filter(|r| r.child.id() == pid) {
+            let _ = running.child.kill();
+        }
+    }
+
     pub fn speed(&self) -> Option<Speed> {
         *lock(&self.speed)
     }

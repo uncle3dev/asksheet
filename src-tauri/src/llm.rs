@@ -104,6 +104,32 @@ impl Endpoint {
         request.send().await.is_ok_and(|response| response.status().is_success())
     }
 
+    /// Cho AI đọc trước phần đầu của câu hỏi sắp tới. Chỉ để chạy nhanh hơn nên hỏng cũng không sao.
+    pub async fn warm(&self, messages: &[Message]) {
+        let _ = self.chat(messages, 1).await;
+    }
+
+    /// GPU bị mất thì llama-server vẫn sống nhưng câu nào cũng trả lỗi, nên phải hỏi thử mới biết.
+    pub async fn can_answer(&self) -> bool {
+        let request = self.client.post(format!("{}/completion", self.base)).bearer_auth(&self.api_key);
+        let request = request.timeout(Duration::from_secs(60)).json(&serde_json::json!({ "prompt": "1", "n_predict": 1 }));
+        request.send().await.is_ok_and(|response| response.status().is_success())
+    }
+
+    fn chat(&self, messages: &[Message], max_tokens: u32) -> impl Future<Output = reqwest::Result<reqwest::Response>> {
+        self.client
+            .post(format!("{}/v1/chat/completions", self.base))
+            .bearer_auth(&self.api_key)
+            .timeout(Duration::from_secs(600))
+            .json(&serde_json::json!({
+                "messages": messages,
+                "temperature": 0,
+                "max_tokens": max_tokens,
+                "chat_template_kwargs": { "enable_thinking": self.thinking },
+            }))
+            .send()
+    }
+
     /// Cho AI đọc khoảng 1.500 token và viết 48 token, bằng cỡ một câu hỏi trên file vừa.
     pub async fn measure(&self) -> Result<Speed> {
         #[derive(Deserialize)]
@@ -156,20 +182,8 @@ impl Assistant for Endpoint {
         }
 
         let failed = |e: reqwest::Error| AppError::new("llm_failed").detail(e);
-        let response = self
-            .client
-            .post(format!("{}/v1/chat/completions", self.base))
-            .bearer_auth(&self.api_key)
-            .timeout(Duration::from_secs(600))
-            .json(&serde_json::json!({
-                "messages": messages,
-                "temperature": 0,
-                "max_tokens": MAX_ANSWER_TOKENS * if self.thinking { 2 } else { 1 },
-                "chat_template_kwargs": { "enable_thinking": self.thinking },
-            }))
-            .send()
-            .await
-            .map_err(failed)?;
+        let max_tokens = MAX_ANSWER_TOKENS * if self.thinking { 2 } else { 1 };
+        let response = self.chat(messages, max_tokens).await.map_err(failed)?;
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
             let code = if body.contains("exceed_context_size") { "prompt_too_long" } else { "llm_failed" };
@@ -245,9 +259,10 @@ Quy tắc:
 - Yêu cầu mới nói tiếp yêu cầu trước thì chọn Sheet phù hợp với cả hai.";
 
 /// Hỏi AI cần những Sheet nào, khi file có quá nhiều Sheet để gửi hết cấu trúc.
-pub fn pick_messages(catalog: &str, question: &str, previous: &[Previous]) -> Vec<Message> {
+/// `hidden`: cột liên quan tới câu hỏi nhưng không đủ chỗ trong danh mục.
+pub fn pick_messages(catalog: &str, hidden: &str, question: &str, previous: &[Previous]) -> Vec<Message> {
     let before = previous.last().map(|p| format!("Yêu cầu trước: {}\n", p.question)).unwrap_or_default();
-    let content = format!("Danh mục Sheet:\n{catalog}\n{before}Yêu cầu mới: {question}");
+    let content = format!("Danh mục Sheet:\n{catalog}\n{hidden}{before}Yêu cầu mới: {question}");
     vec![Message { role: "system", content: PICK_PROMPT.into() }, Message { role: "user", content }]
 }
 

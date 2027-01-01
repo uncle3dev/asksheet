@@ -6,6 +6,8 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::{
     analysis::contains_words,
     db::{Table, WorkbookDb},
@@ -16,52 +18,74 @@ use crate::{
 pub const MAX_PICKED: usize = 3;
 /// Số Sheet thêm vào theo từ trùng với câu hỏi, phòng khi AI chọn sót.
 const MAX_MATCHED: usize = 2;
+/// Khoảng 700 token.
+const SHORT_SHEET_CHARS: usize = 2_000;
 /// Danh mục càng dài thì máy không có GPU rời càng phải chờ lâu.
 pub const MAX_CATALOG_CHARS: usize = 7_000;
+const MAX_HIDDEN_CHARS: usize = 1_500;
 const MAX_NAME_CHARS: usize = 60;
 /// Dòng danh mục ngắn hơn mức này thì không còn chỗ cho tên cột.
 const MIN_LINE_CHARS: usize = 60;
 
 /// Danh mục Sheet cho AI chọn, mỗi dòng: `số. tên (số dòng): cột, cột…`. Số là vị trí trong `tables`, tính từ 1.
-pub fn catalog(tables: &[Table], question: &str, max_chars: usize) -> String {
+/// Danh mục không đổi theo câu hỏi, để AI dùng lại phần đã đọc ở câu trước; cột được nhắc tới mà bị cắt mất
+/// thì nằm trong phần thứ hai, đặt sau danh mục.
+pub fn catalog(tables: &[Table], question: &str, max_chars: usize) -> (String, String) {
     let question = fold(question);
     let mut seen: HashMap<Vec<&str>, usize> = HashMap::new();
-    let mut entries: Vec<(usize, usize, String)> = tables
+    let mut entries: Vec<(usize, Vec<&str>, String)> = tables
         .iter()
         .enumerate()
         .filter(|(_, table)| table.row_count > 0)
         .map(|(i, table)| {
-            // Cột được nhắc tới đứng trước để không bị cắt mất; cột không có tên thì bỏ qua.
-            let (asked, others): (Vec<&str>, Vec<&str>) =
-                table.columns.iter().map(|c| c.name.as_str()).filter(|name| !is_unnamed(name)).partition(|name| {
-                    let name = fold(name);
-                    name.len() >= 2 && contains_words(&question, &name)
-                });
-            let score = asked.len() + 10 * usize::from(contains_words(&question, &fold(&table.name)));
+            let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).filter(|n| !is_unnamed(n)).collect();
+            let asked = columns.iter().copied().filter(|name| is_asked(&question, name)).collect();
             let name: String = table.name.chars().take(MAX_NAME_CHARS).collect();
-            let columns = [asked, others].concat();
             // Các Sheet theo từng tháng thường giống hệt nhau, chỉ cần liệt kê cột một lần.
-            let columns = match seen.get(&columns) {
-                Some(first) => format!("cột giống Sheet {}", first + 1),
+            let (asked, columns) = match seen.get(&columns) {
+                Some(first) => (Vec::new(), format!("cột giống Sheet {}", first + 1)),
                 None => {
                     let text = columns.join(", ");
                     seen.insert(columns, i);
-                    text
+                    (asked, text)
                 }
             };
-            (i, score, format!("{}. {name} ({} dòng): {columns}", i + 1, table.row_count))
+            (i, asked, format!("{}. {name} ({} dòng): {columns}", i + 1, table.row_count))
         })
         .collect();
     // Quá nhiều Sheet thì giữ những Sheet liên quan nhất.
     let most = (max_chars / MIN_LINE_CHARS).max(1);
     if entries.len() > most {
-        entries.sort_by_key(|(i, score, _)| (Reverse((*score, tables[*i].row_count)), *i));
+        entries.sort_by_key(|(i, asked, _)| {
+            let named = contains_words(&question, &fold(&tables[*i].name));
+            (Reverse((asked.len() + 10 * usize::from(named), tables[*i].row_count)), *i)
+        });
         entries.truncate(most);
         entries.sort_by_key(|(i, ..)| *i);
     }
     let lengths: Vec<usize> = entries.iter().map(|(.., line)| line.chars().count() + 1).collect();
-    let limit = line_limit(&lengths, max_chars);
-    entries.iter().map(|(.., line)| shorten(line, limit.saturating_sub(1)) + "\n").collect()
+    let limit = line_limit(&lengths, max_chars).saturating_sub(1);
+    let (mut catalog, mut hidden) = (String::new(), String::new());
+    for (i, asked, line) in &entries {
+        let shown = shorten(line, limit);
+        // Bỏ tên cuối vì có thể đã bị cắt dở.
+        let whole = if shown == *line { &shown } else { shown.rsplit_once(", ").map_or("", |(whole, _)| whole) };
+        let cut: Vec<&str> = asked.iter().copied().filter(|name| !whole.contains(name)).collect();
+        if !cut.is_empty() {
+            let more = format!("Sheet {} còn có cột: {}\n", i + 1, cut.join(", "));
+            if hidden.chars().count() + more.chars().count() <= MAX_HIDDEN_CHARS {
+                hidden.push_str(&more);
+            }
+        }
+        catalog.push_str(&shown);
+        catalog.push('\n');
+    }
+    (catalog, hidden)
+}
+
+fn is_asked(question: &str, column: &str) -> bool {
+    let column = fold(column);
+    column.len() >= 2 && contains_words(question, &column)
 }
 
 /// Mức cắt lớn nhất để tổng độ dài các dòng không vượt `max`: Sheet ít cột nhường chỗ cho Sheet nhiều cột.
@@ -93,13 +117,22 @@ pub fn is_unnamed(name: &str) -> bool {
 }
 
 /// Thứ tự ưu tiên: Sheet được gọi tên, Sheet AI chọn, rồi Sheet của câu hỏi trước (để hỏi nối tiếp).
-/// Thêm vài Sheet trùng nhiều từ với câu hỏi, để AI còn đường sửa nếu chọn sót.
+/// Thêm vài Sheet trùng nhiều từ với câu hỏi, phòng khi AI chọn nhầm. Sheet dài chỉ được thêm khi trùng nhiều hơn
+/// mọi Sheet đã chọn, vì mỗi Sheet như vậy bắt máy chậm đọc thêm cả chục giây.
 pub fn choose<'a>(db: &'a WorkbookDb, question: &str, previous: &[Previous], reply: &str) -> Vec<&'a Table> {
     let tables = &db.tables;
     let mut chosen: Vec<&Table> = named(tables, question);
+    let has_named = !chosen.is_empty();
     chosen.extend(numbers(reply, tables.len()).into_iter().take(MAX_PICKED).map(|i| &tables[i]));
     chosen.extend(previous.last().map(|p| db.used_tables(&p.sql)).unwrap_or_default());
-    chosen.extend(matched(tables, question).into_iter().take(MAX_MATCHED));
+    // Người dùng đã nói rõ tên Sheet thì không cần đoán thêm.
+    let matched = if has_named { Vec::new() } else { matched(tables, question) };
+    let best = matched.iter().position(|table| chosen.iter().any(|c| c.alias == table.alias)).unwrap_or(matched.len());
+    for (i, table) in matched.into_iter().enumerate().take(MAX_MATCHED) {
+        if i < best || table.describe(false).chars().count() <= SHORT_SHEET_CHARS {
+            chosen.push(table);
+        }
+    }
     let mut seen = HashSet::new();
     chosen.retain(|table| seen.insert(&table.alias));
     chosen
@@ -119,27 +152,47 @@ fn named<'a>(tables: &'a [Table], question: &str) -> Vec<&'a Table> {
     found.iter().filter(|(_, name)| longest(name)).map(|(table, _)| *table).take(MAX_PICKED).collect()
 }
 
+/// Một từ: bản bỏ dấu, và bản giữ dấu (không phân biệt "hoà" với "hòa").
+type Word = (String, String);
+
+fn words(text: &str) -> HashSet<Word> {
+    let text: String = text.nfc().collect();
+    let words = text.split(|c: char| !c.is_alphanumeric()).map(|word| {
+        let mut marked: Vec<char> = word.to_lowercase().nfd().collect();
+        marked.sort_unstable();
+        (fold(word), marked.into_iter().collect())
+    });
+    words.filter(|(plain, _)| plain.len() >= 2).collect()
+}
+
+fn has_marks((plain, marked): &Word) -> bool {
+    plain.chars().count() != marked.chars().count() || marked.contains('đ')
+}
+
 /// Xếp Sheet theo số từ của câu hỏi có trong tên Sheet và tên cột. Từ càng ít Sheet có thì càng nặng điểm:
 /// "nhập" chỉ có ở Sheet nhập kho, còn "chi nhánh" thì Sheet nào cũng có.
+/// Câu hỏi có dấu thì "tình hình" không trùng với "Tỉnh thành"; chỉ bỏ qua dấu khi một bên viết không dấu.
 fn matched<'a>(tables: &'a [Table], question: &str) -> Vec<&'a Table> {
-    let words = |text: &str| -> HashSet<String> {
-        fold(text).split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 2).map(String::from).collect()
-    };
     let asked = words(question);
-    let of_tables: Vec<(HashSet<String>, HashSet<String>)> = tables
+    let strict = asked.iter().any(has_marks);
+    let has = |found: &HashSet<Word>, word: &Word| {
+        found.contains(word) || found.iter().any(|other| other.0 == word.0 && !(strict && has_marks(other)))
+    };
+    let of_tables: Vec<(HashSet<Word>, HashSet<Word>)> = tables
         .iter()
         .map(|t| (words(&t.name), t.columns.iter().flat_map(|c| words(&c.name)).collect()))
         .collect();
-    let weight: HashMap<&String, f64> = asked
+    let weight: HashMap<&Word, f64> = asked
         .iter()
         .map(|word| {
-            let count = of_tables.iter().filter(|(name, columns)| name.contains(word) || columns.contains(word)).count();
+            let count = of_tables.iter().filter(|(name, columns)| has(name, word) || has(columns, word)).count();
             (word, if count == 0 { 0.0 } else { (1.0 + tables.len() as f64 / count as f64).ln() })
         })
         .collect();
     let score = |i: usize| -> f64 {
         let (name, columns) = &of_tables[i];
-        let once = |word: &&String| f64::from(u8::from(name.contains(*word)) + u8::from(columns.contains(*word)));
+        // Tên Sheet nói bảng về cái gì, nên nặng hơn: Sheet tồn kho cũng có cột "Ngày nhập".
+        let once = |word: &Word| f64::from(2 * u8::from(has(name, word)) + u8::from(has(columns, word)));
         weight.iter().map(|(word, weight)| weight * once(word)).sum()
     };
     let mut scored: Vec<(f64, &Table)> = tables.iter().enumerate().map(|(i, table)| (score(i), table)).collect();
@@ -219,6 +272,39 @@ mod tests {
     }
 
     #[test]
+    fn adds_long_sheets_only_when_they_match_better() {
+        let long: Vec<String> = (0..80).map(|i| format!("Chỉ tiêu báo cáo số {i}")).chain(["Nhóm xe".into()]).collect();
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        let db = workbook(&[
+            ("KHO_TỒN", &["Nhóm xe", "Ngày nhập", "Số lượng", "Xe"]),
+            ("KHO_Nhập", &["Nhóm xe", "Số lượng"]),
+            ("Tổng hợp", &long),
+        ]);
+        let ask = |question: &str, reply: &str| names(&choose(&db, question, &[], reply));
+        // AI chọn nhầm Sheet tồn kho thì Sheet nhập, vốn ngắn, vẫn được đưa vào.
+        assert_eq!(ask("số lượng xe nhập theo nhóm xe", "1"), ["KHO_TỒN", "KHO_Nhập"]);
+        assert_eq!(ask("báo cáo nhóm xe nhập", "2")[..2], ["KHO_Nhập", "Tổng hợp"]);
+        assert!(!ask("nhóm xe nhập", "2").contains(&"Tổng hợp".to_string()));
+    }
+
+    #[test]
+    fn matching_respects_vietnamese_marks() {
+        let db = workbook(&[
+            ("Khách", &["Nhân viên", "Tỉnh thành", "Giữ chỗ"]),
+            ("Báo cáo", &["Nhân viên", "Tỉnh thành"]),
+            ("KHO_TỒN", &["Chi nhánh", "Số lượng"]),
+            ("XUAT HOA DON", &["Mã"]),
+        ]);
+        let first = |question: &str| names(&matched(&db.tables, question)).first().cloned();
+        assert_eq!(first("nhận xét tình hình tồn kho"), Some("KHO_TỒN".into()));
+        assert_eq!(first("bao nhiêu xe tồn"), Some("KHO_TỒN".into()));
+        // Một bên không dấu thì vẫn nhận ra nhau.
+        assert_eq!(first("ton kho"), Some("KHO_TỒN".into()));
+        assert_eq!(first("danh sách hóa đơn xuất"), Some("XUAT HOA DON".into()));
+        assert_eq!(words("hoà"), words("hòa"));
+    }
+
+    #[test]
     fn catalog_and_description_fit_the_limit() {
         let headers: Vec<String> = (0..40).map(|i| format!("Cột dài số {i} của bảng")).chain(["Biển số xe".into()]).collect();
         let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
@@ -226,9 +312,12 @@ mod tests {
         let sheets: Vec<(&str, &[&str])> = named.iter().map(|n| (n.as_str(), headers.as_slice())).collect();
         let db = workbook(&sheets);
         for limit in [13_000, 6_000, 1_000] {
-            let text = catalog(&db.tables, "biển số xe của sheet 47", limit);
+            let (text, hidden) = catalog(&db.tables, "biển số xe của sheet 47", limit);
             assert!(text.chars().count() <= limit, "{limit}");
-            assert!(text.contains("1. Sheet 0 (1 dòng): Biển số xe") || limit < 4_000, "{text}");
+            // Cột được hỏi nằm cuối nên bị cắt khỏi danh mục, nhưng vẫn phải tới được AI.
+            assert!(text.contains("Biển số xe") || hidden == "Sheet 1 còn có cột: Biển số xe\n", "{text}{hidden}");
+            // Đủ chỗ cho mọi Sheet thì câu hỏi khác vẫn ra đúng danh mục cũ.
+            assert!(limit < 4_000 || text == catalog(&db.tables, "cột dài số 3 của bảng", limit).0);
             assert!(text.contains("48. Sheet 47 (1 dòng): "), "{text}");
         }
         let all: Vec<&Table> = db.tables.iter().collect();

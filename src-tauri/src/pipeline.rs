@@ -176,6 +176,27 @@ async fn analyze(
     }))
 }
 
+/// Cấu trúc của cả file, nếu đủ ngắn để gửi một lần.
+fn whole_schema(workbook: &WorkbookDb) -> Option<String> {
+    let schemas = [true, false].into_iter().map(|with_samples| workbook.schema_prompt(with_samples));
+    schemas.into_iter().find(|schema| schema.chars().count() <= MAX_SCHEMA_CHARS)
+}
+
+fn pick_messages(workbook: &WorkbookDb, question: &str, previous: &[Previous]) -> Vec<llm::Message> {
+    let (catalog, hidden) = sheets::catalog(&workbook.tables, question, sheets::MAX_CATALOG_CHARS);
+    llm::pick_messages(&catalog, &hidden, question, previous)
+}
+
+/// Lời nhắn đầu tiên AI sẽ nhận khi người dùng hỏi về file này, chỉ thiếu câu hỏi: cho AI đọc trước lúc họ còn đang gõ.
+pub fn opening(workbook: &WorkbookDb) -> Vec<llm::Message> {
+    match whole_schema(workbook) {
+        Some(schema) => {
+            llm::question_messages(&schema, "", &[], chrono::Local::now().date_naive(), workbook.language)
+        }
+        None => pick_messages(workbook, "", &[]),
+    }
+}
+
 async fn query_once(
     workbook: &Arc<WorkbookDb>,
     question: &str,
@@ -185,15 +206,10 @@ async fn query_once(
     progress: &(impl Fn(Step) + Send + Sync),
 ) -> Result<Answer> {
     progress(Step::Thinking);
-    let whole = [true, false]
-        .into_iter()
-        .map(|with_samples| workbook.schema_prompt(with_samples))
-        .find(|schema| schema.chars().count() <= MAX_SCHEMA_CHARS);
-    let (schema, offered) = match whole {
+    let (schema, offered) = match whole_schema(workbook) {
         Some(schema) => (schema, workbook.tables.iter().collect()),
         None => {
-            let catalog = sheets::catalog(&workbook.tables, question, sheets::MAX_CATALOG_CHARS);
-            let reply = ask(assistant, &llm::pick_messages(&catalog, question, previous), cancel).await?;
+            let reply = ask(assistant, &pick_messages(workbook, question, previous), cancel).await?;
             let chosen = sheets::choose(workbook, question, previous, &reply);
             sheets::describe(&chosen, MAX_SCHEMA_CHARS).ok_or_else(|| AppError::new("prompt_too_long"))?
         }
@@ -848,6 +864,10 @@ mod tests {
         let endpoint = live_endpoint(port);
         let path = PathBuf::from(std::env::var("ASKSHEET_FILE").expect("ASKSHEET_FILE"));
         let db = Arc::new(WorkbookDb::load(&path, Language::Vi).unwrap_or_else(|e| panic!("{e}")));
+        // App cho AI đọc trước ngay khi người dùng chọn file, nên thời gian này không tính vào câu hỏi.
+        let started = std::time::Instant::now();
+        endpoint.warm(&opening(&db)).await;
+        println!("\nđọc trước file ({:.1?})", started.elapsed());
         for question in std::env::var("ASKSHEET_QUESTIONS").expect("ASKSHEET_QUESTIONS").lines() {
             let started = std::time::Instant::now();
             let answer = query_once(&db, question, &[], &endpoint, &CancellationToken::new(), &|_| {}).await;

@@ -40,6 +40,8 @@ pub struct AppState {
     pub thinking: Mutex<bool>,
     pub task: Mutex<Option<CancellationToken>>,
     pub download: Mutex<Option<CancellationToken>>,
+    /// File mà AI đang đọc trước.
+    pub warming: Mutex<Option<(PathBuf, CancellationToken)>>,
 }
 
 #[derive(Serialize)]
@@ -153,6 +155,30 @@ impl AppState {
         Ok(workbook)
     }
 
+    /// Cho AI đọc trước cấu trúc file trong lúc người dùng gõ câu hỏi. Chọn file khác thì bỏ file đang đọc dở.
+    fn warm_up(&self, workbook: &Arc<WorkbookDb>) {
+        let token = CancellationToken::new();
+        self.stop_warming(None);
+        *lock(&self.warming) = Some((workbook.path.clone(), token.clone()));
+        let (engine, workbook, thinking) = (self.engine.clone(), workbook.clone(), *lock(&self.thinking));
+        tauri::async_runtime::spawn(token.run_until_cancelled_owned(async move {
+            if let Ok(mut endpoint) = engine.endpoint().await {
+                endpoint.thinking = thinking;
+                endpoint.warm(&pipeline::opening(&workbook)).await;
+            }
+        }));
+    }
+
+    /// Câu hỏi về chính file đang đọc thì cứ để đọc tiếp, vì câu hỏi đó cũng cần phần này.
+    fn stop_warming(&self, unless: Option<&Path>) {
+        let mut warming = lock(&self.warming);
+        if warming.as_ref().is_some_and(|(path, _)| Some(path.as_path()) != unless) {
+            if let Some((_, token)) = warming.take() {
+                token.cancel();
+            }
+        }
+    }
+
     fn describe(&self, workbook: &WorkbookDb) -> FileInfo {
         lock(&self.known_files).insert(workbook.path.clone());
         FileInfo {
@@ -168,6 +194,12 @@ impl AppState {
                 })
                 .collect(),
         }
+    }
+
+    /// File app vừa tạo: chỉ để mở hoặc xem trong thư mục, nên không cần đọc lại.
+    fn created(&self, path: PathBuf) -> FileInfo {
+        lock(&self.known_files).insert(path.clone());
+        FileInfo { name: file_name(&path), path, sheets: Vec::new() }
     }
 
     fn known(&self, path: PathBuf) -> Result<PathBuf> {
@@ -281,6 +313,7 @@ pub fn use_default_model(state: State<'_, AppState>) -> Result<()> {
 #[tauri::command]
 pub async fn inspect_file(state: State<'_, AppState>, path: PathBuf) -> Result<FileInfo> {
     let workbook = state.workbook(path).await?;
+    state.warm_up(&workbook);
     Ok(state.describe(&workbook))
 }
 
@@ -299,6 +332,7 @@ pub async fn run_query(
         let _ = app.emit("task-progress", TaskProgress { task_id: task_id.clone(), step });
     };
     progress(Step::Reading);
+    state.stop_warming(Some(&path));
     let workbook = state.workbook(path).await?;
     let mut endpoint = tokio::select! {
         () = slot.token.cancelled() => return Err(AppError::new("cancelled")),
@@ -306,13 +340,13 @@ pub async fn run_query(
     };
     endpoint.thinking = *lock(&state.thinking);
     let request = Request { question: &question, previous: &previous, mode };
-    let answer =
-        pipeline::run(workbook.clone(), request, &endpoint, &state.output_dir, &slot.token, progress).await?;
+    let answer = pipeline::run(workbook.clone(), request, &endpoint, &state.output_dir, &slot.token, progress).await;
+    if answer.as_ref().is_err_and(|error| error.code == "llm_failed") {
+        state.engine.recover().await;
+    }
+    let answer = answer?;
 
-    let file = match answer.file {
-        Some(path) => Some(state.describe(&*state.workbook(path).await?)),
-        None => None,
-    };
+    let file = answer.file.map(|path| state.created(path));
     let source_sheets = match workbook.tables.len() {
         0 | 1 => Vec::new(),
         _ => workbook.used_tables(&answer.sql).iter().map(|table| table.name.clone()).collect(),
@@ -348,7 +382,7 @@ pub async fn export_answer(
     let _slot = Slot::take(&state.task)?;
     let workbook = state.workbook(path).await?;
     let file = pipeline::export_answer(workbook, question, sql, comments, analyzed, &state.output_dir).await?;
-    Ok(state.describe(&*state.workbook(file).await?))
+    Ok(state.created(file))
 }
 
 #[tauri::command]
