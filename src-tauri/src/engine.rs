@@ -16,8 +16,9 @@ use tauri_plugin_shell::ShellExt;
 use tokio::sync::watch;
 
 use crate::{
+    diagnostics::{self, Device},
     error::{AppError, Result},
-    llm::{self, Endpoint},
+    llm::{self, Endpoint, Speed},
 };
 
 /// Windows: không hiện cửa sổ CMD.
@@ -25,6 +26,9 @@ use crate::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 8192 cho cấu trúc file, câu hỏi và câu trả lời, cộng phần suy nghĩ.
 const CONTEXT_TOKENS: &str = "9216";
+/// Nhớ phần cấu trúc file đã đọc để câu hỏi sau khỏi đọc lại: trên file nhiều Sheet, M1 giảm từ 14,6 xuống 3,1 giây.
+/// Mặc định của llama-server lên tới 8GB RAM.
+const PROMPT_CACHE_MB: &str = "1024";
 /// Ổ đĩa chậm có thể mất vài phút để nạp ~4,7GB lần đầu.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -37,17 +41,28 @@ pub enum Status {
     Failed { detail: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compute {
+    /// llama-server tự chọn GPU nếu máy có.
+    Auto,
+    Cpu,
+}
+
 pub struct Engine {
     app: AppHandle,
     pid_file: PathBuf,
     log_file: PathBuf,
     running: Mutex<Option<Running>>,
     status: watch::Sender<Status>,
+    /// Lý do kỹ thuật khi GPU hỏng và app phải chuyển sang CPU.
+    gpu_problem: Mutex<Option<String>>,
+    speed: Mutex<Option<Speed>>,
 }
 
 struct Running {
     child: Child,
     endpoint: Endpoint,
+    compute: Compute,
 }
 
 impl Engine {
@@ -58,6 +73,8 @@ impl Engine {
             log_file: app_data.join("llama-server.log"),
             running: Mutex::new(None),
             status: watch::Sender::new(Status::Stopped),
+            gpu_problem: Mutex::default(),
+            speed: Mutex::default(),
         })
     }
 
@@ -65,16 +82,19 @@ impl Engine {
         self.status.borrow().clone()
     }
 
+    /// Lần nào cũng thử GPU trước: driver có thể đã được cập nhật.
     pub fn start(self: &Arc<Self>, model: &Path) {
         self.stop();
         self.kill_leftover();
+        *lock(&self.gpu_problem) = None;
+        *lock(&self.speed) = None;
         self.set_status(Status::Starting);
-        match self.spawn(model) {
+        match self.spawn(model, Compute::Auto) {
             Ok(running) => {
                 let (pid, endpoint) = (running.child.id(), running.endpoint.clone());
                 *self.lock() = Some(running);
-                let engine = self.clone();
-                tauri::async_runtime::spawn(async move { engine.supervise(pid, endpoint).await });
+                let (engine, model) = (self.clone(), model.to_path_buf());
+                tauri::async_runtime::spawn(async move { engine.supervise(pid, endpoint, model).await });
             }
             Err(error) => self.set_status(Status::Failed { detail: error.to_string() }),
         }
@@ -88,6 +108,26 @@ impl Engine {
             let _ = fs::remove_file(&self.pid_file);
         }
         self.set_status(Status::Stopped);
+    }
+
+    /// AI đang chạy bằng gì; chưa biết khi model còn đang nạp.
+    pub fn device(&self) -> Option<Device> {
+        if self.status() != Status::Ready {
+            return None;
+        }
+        let log = fs::read(&self.log_file).unwrap_or_default();
+        let gpu = diagnostics::gpu_name(&String::from_utf8_lossy(&log));
+        Some(Device { gpu, gpu_problem: lock(&self.gpu_problem).clone() })
+    }
+
+    pub async fn measure(&self) -> Result<Speed> {
+        let speed = self.endpoint().await?.measure().await?;
+        *lock(&self.speed) = Some(speed);
+        Ok(speed)
+    }
+
+    pub fn speed(&self) -> Option<Speed> {
+        *lock(&self.speed)
     }
 
     /// Địa chỉ của AI, đợi nếu model còn đang nạp.
@@ -109,7 +149,7 @@ impl Engine {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Running>> {
-        self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.running)
     }
 
     fn set_status(&self, status: Status) {
@@ -123,7 +163,7 @@ impl Engine {
         }
     }
 
-    fn spawn(&self, model: &Path) -> std::result::Result<Running, Box<dyn std::error::Error>> {
+    fn spawn(&self, model: &Path, compute: Compute) -> std::result::Result<Running, Box<dyn std::error::Error>> {
         // Hỏi hệ điều hành một port trống thay vì đặt cứng, tránh đụng ứng dụng khác.
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let endpoint = Endpoint::new(port);
@@ -143,36 +183,60 @@ impl Engine {
             .arg(model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .args(["--ctx-size", CONTEXT_TOKENS, "--parallel", "1"])
-            // Mặc định cache prompt chiếm tới 8GB RAM.
-            .args(["--cache-ram", "0", "--no-ui", "--offline"])
+            .args(["--cache-ram", PROMPT_CACHE_MB, "--no-ui", "--offline"])
+            // Mức 4 mới ghi tên GPU đang dùng; không mức nào dưới 5 ghi nội dung câu hỏi.
+            .args(["--log-verbosity", "4"])
             .args(["--reasoning-budget", llm::THINKING_TOKENS])
             // Qua biến môi trường để khoá không lộ trong danh sách tiến trình.
             .env("LLAMA_API_KEY", &endpoint.api_key)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        if compute == Compute::Cpu {
+            command.args(["--device", "none"]);
+        }
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
 
         let child = command.spawn()?;
         let _ = fs::write(&self.pid_file, child.id().to_string());
-        Ok(Running { child, endpoint })
+        Ok(Running { child, endpoint, compute })
     }
 
-    /// Đợi model nạp xong rồi canh chừng: tiến trình chết lúc nào thì báo lúc đó.
-    async fn supervise(self: Arc<Self>, pid: u32, endpoint: Endpoint) {
-        let started = Instant::now();
+    /// Đợi model nạp xong rồi canh chừng: GPU làm chết tiến trình thì chạy lại bằng CPU, CPU cũng chết thì báo lỗi.
+    async fn supervise(self: Arc<Self>, mut pid: u32, mut endpoint: Endpoint, model: PathBuf) {
+        let mut started = Instant::now();
         let mut ready = false;
         loop {
             {
                 let mut running = self.lock();
                 let Some(current) = running.as_mut().filter(|r| r.child.id() == pid) else { return };
-                if let Ok(Some(exit)) = current.child.try_wait() {
+                let problem = match current.child.try_wait() {
+                    Ok(Some(exit)) => Some(exit.to_string()),
+                    _ if !ready && started.elapsed() > LOAD_TIMEOUT => {
+                        let _ = current.child.kill();
+                        let _ = current.child.wait();
+                        Some("Timed out loading the model".to_string())
+                    }
+                    _ => None,
+                };
+                if let Some(problem) = problem {
+                    let compute = current.compute;
+                    let detail = format!("{problem}\n{}", self.log_tail());
                     *running = None;
-                    drop(running);
                     let _ = fs::remove_file(&self.pid_file);
-                    self.set_status(Status::Failed { detail: format!("{exit}\n{}", self.log_tail()) });
-                    return;
+                    // Vẫn giữ khoá `running` để stop() không chen vào giữa rồi bỏ sót tiến trình mới.
+                    let retried = (compute == Compute::Auto).then(|| self.spawn(&model, Compute::Cpu));
+                    let Some(Ok(next)) = retried else {
+                        self.set_status(Status::Failed { detail });
+                        return;
+                    };
+                    *lock(&self.gpu_problem) = Some(detail);
+                    *lock(&self.speed) = None;
+                    (pid, endpoint) = (next.child.id(), next.endpoint.clone());
+                    (started, ready) = (Instant::now(), false);
+                    *running = Some(next);
+                    self.set_status(Status::Starting);
                 }
             }
             if !ready && endpoint.is_healthy().await {
@@ -181,11 +245,6 @@ impl Engine {
                 if self.lock().as_ref().is_some_and(|r| r.child.id() == pid) {
                     self.set_status(Status::Ready);
                 }
-            }
-            if !ready && started.elapsed() > LOAD_TIMEOUT {
-                self.stop();
-                self.set_status(Status::Failed { detail: format!("Timed out loading the model\n{}", self.log_tail()) });
-                return;
             }
             tokio::time::sleep(Duration::from_millis(if ready { 2000 } else { 400 })).await;
         }
@@ -215,4 +274,8 @@ impl Engine {
         }
         let _ = fs::remove_file(&self.pid_file);
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

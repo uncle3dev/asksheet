@@ -11,6 +11,19 @@ export const vi = {
     stopped: 'AI chưa chạy',
     failed: 'AI gặp lỗi',
     restart: 'Khởi động lại',
+    runsOn: 'Chạy bằng',
+    gpu: (name: string) => `GPU ${name}`,
+    cpu: 'CPU',
+    gpuProblem:
+      'AI không chạy được bằng GPU nên app đã chuyển sang CPU, câu trả lời sẽ chậm hơn. Bạn thử cập nhật driver card đồ hoạ rồi mở lại app nhé.',
+    speed: 'Tốc độ',
+    speedValue: (read: number, write: number) => `đọc ${read}, viết ${write} token/giây`,
+    measure: 'Đo tốc độ',
+    measuring: 'Đang đo…',
+    copy: 'Chép báo cáo',
+    copied: 'Đã chép báo cáo. Báo cáo không có dữ liệu trong file của bạn.',
+    copyFailed: 'Chưa chép được. Bạn mở "Xem báo cáo" rồi chép bằng tay nhé.',
+    report: 'Xem báo cáo',
   },
 
   setup: {

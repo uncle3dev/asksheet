@@ -75,6 +75,13 @@ jobs:
       - name: Tải llama-server
         run: npm run sidecar -- ${{ env.TARGET }}
 
+      # Máy của GitHub không có GPU: llama-server vẫn phải chạy lên được với đúng các tuỳ chọn app dùng khi GPU hỏng.
+      - name: Thử llama-server khi không có GPU
+        shell: bash
+        run: |
+          export PATH="$PWD/src-tauri/binaries/windows:$PATH"
+          "src-tauri/binaries/llama-server-$TARGET.exe" --cache-ram 1024 --log-verbosity 4 --device none --list-devices
+
       - name: Kiểm thử giao diện
         run: npm test
 

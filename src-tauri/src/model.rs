@@ -53,7 +53,7 @@ pub enum Phase {
 /// Model đang dùng, để hiện trong Cài đặt.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ModelInfo {
-    name: String,
+    pub name: String,
     size: u64,
     path: PathBuf,
     /// Nơi app đã tải về; `None` nếu là file có sẵn trên máy.

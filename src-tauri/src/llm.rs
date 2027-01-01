@@ -71,6 +71,13 @@ pub trait Assistant: Sync {
 pub const THINKING_TOKENS: &str = "1024";
 const MAX_ANSWER_TOKENS: u32 = 1024;
 
+/// Số token mỗi giây khi đọc yêu cầu và khi viết câu trả lời.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Speed {
+    pub read: f64,
+    pub write: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     base: String,
@@ -95,6 +102,41 @@ impl Endpoint {
     pub async fn is_healthy(&self) -> bool {
         let request = self.client.get(format!("{}/health", self.base)).timeout(Duration::from_secs(3));
         request.send().await.is_ok_and(|response| response.status().is_success())
+    }
+
+    /// Cho AI đọc khoảng 1.500 token và viết 48 token, bằng cỡ một câu hỏi trên file vừa.
+    pub async fn measure(&self) -> Result<Speed> {
+        #[derive(Deserialize)]
+        struct Measured {
+            timings: Timings,
+        }
+        #[derive(Deserialize)]
+        struct Timings {
+            prompt_per_second: f64,
+            predicted_per_second: f64,
+        }
+        // Mã ngẫu nhiên đứng đầu để AI phải đọc lại từ đầu, không lấy phần đã nhớ.
+        let rows: String = (1..=90).map(|n| format!("Row {n}: branch {}, revenue {}\n", n % 7, n * 137)).collect();
+        let failed = |e: reqwest::Error| AppError::new("llm_failed").detail(e);
+        let measured: Measured = self
+            .client
+            .post(format!("{}/completion", self.base))
+            .bearer_auth(&self.api_key)
+            .timeout(Duration::from_secs(600))
+            .json(&serde_json::json!({
+                "prompt": format!("{}\n{rows}Summary:", uuid::Uuid::new_v4()),
+                "temperature": 0,
+                "n_predict": 48,
+                "ignore_eos": true,
+            }))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(failed)?
+            .json()
+            .await
+            .map_err(failed)?;
+        Ok(Speed { read: measured.timings.prompt_per_second, write: measured.timings.predicted_per_second })
     }
 }
 

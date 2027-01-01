@@ -11,6 +11,7 @@ import { useUpdate } from '../composables/useUpdate'
 import { errorText, t } from '../i18n'
 import { api, toAppError, type ModelStatus } from '../lib/api'
 import { formatGb } from '../lib/format'
+import EngineSpeed from './EngineSpeed.vue'
 import Icon from './Icon.vue'
 import LanguageSwitch from './LanguageSwitch.vue'
 
@@ -44,6 +45,8 @@ const { restart } = useSidecarStatus()
 const { show } = useToast()
 const { state: updateState, visible: updateVisible, check: checkUpdate } = useUpdate()
 const version = ref('')
+/** Mỗi lần mở hộp thoại thì đọc lại tình trạng AI. */
+const opened = ref(0)
 
 /** Có bản mới thì thanh thông báo hiện ở đầu cửa sổ, nên đóng hộp thoại cho thấy. */
 async function lookForUpdate() {
@@ -73,6 +76,7 @@ async function chooseModel() {
 
 async function open() {
   dialog.value?.showModal()
+  opened.value++
   version.value = await getVersion()
   await refreshModel()
 }
@@ -144,7 +148,8 @@ defineExpose({ open })
           <dd class="min-w-0 break-words select-text">{{ row.value }}</dd>
         </template>
       </dl>
-      <p class="mt-3 text-sm text-muted">{{ t.settings.modelHint }}</p>
+      <EngineSpeed :key="opened" />
+      <p class="mt-5 text-sm text-muted">{{ t.settings.modelHint }}</p>
       <div class="mt-3 flex flex-wrap gap-2 text-sm">
         <button
           class="rounded-lg border border-line px-3 py-1.5 hover:bg-sunken disabled:opacity-40"

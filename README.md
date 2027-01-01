@@ -52,6 +52,14 @@ Place the `.gguf` model file next to the app (or in a `models` subfolder), or ch
 
 The AI can think before it answers, which takes much longer. This is off by default. Turn it on with the **Thinking** button below the chat box or under **Settings → AI model**.
 
+### Speed
+
+The AI uses your graphics card (GPU) when it can, including the one built into Intel and AMD laptop processors. If the GPU fails, the app switches to the CPU by itself.
+
+**Settings → AI model** shows what the AI runs on. **Measure speed** tests it, and **Copy report** copies the details for a bug report: the app version, your hardware, the speed and any AI error. The report contains no questions or data from your files.
+
+The first question about a file takes the longest. The AI remembers what it read, so the next ones start sooner.
+
 ### Type of result
 
 Choose below the chat box:
@@ -110,6 +118,7 @@ src/                    Vue 3 interface
   components/
 src-tauri/
   src/engine.rs         llama-server lifecycle
+  src/diagnostics.rs    GPU or CPU, speed and the support report
   src/model.rs          Finds, downloads and verifies the model
   src/excel.rs          Reads and writes Excel files
   src/csv_file.rs       Reads CSV files

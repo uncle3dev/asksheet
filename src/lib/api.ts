@@ -62,6 +62,15 @@ export interface ModelStatus {
 }
 
 export type EngineStatus = { state: 'stopped' | 'starting' | 'ready' } | { state: 'failed'; detail: string }
+export interface EngineReport {
+  /** null khi AI chưa chạy; gpu là null khi AI chạy bằng CPU. */
+  device: { gpu: string | null; gpu_problem: string | null } | null
+  /** Số token mỗi giây của lần đo gần nhất. */
+  speed: { read: number; write: number } | null
+  /** Báo cáo kỹ thuật, không có câu hỏi hay dữ liệu trong file. */
+  text: string
+}
+
 /** auto: app và AI tự chọn; answer: chỉ trả lời; file: vừa trả lời vừa tạo file. */
 export type AnswerMode = 'auto' | 'answer' | 'file'
 
@@ -84,6 +93,8 @@ export const api = {
   installUpdate: () => invoke<void>('install_update'),
   engineStatus: () => invoke<EngineStatus>('engine_status'),
   startEngine: () => invoke<void>('start_engine'),
+  engineReport: () => invoke<EngineReport>('engine_report'),
+  measureSpeed: () => invoke<void>('measure_speed'),
   modelStatus: () => invoke<ModelStatus>('model_status'),
   downloadModel: () => invoke<void>('download_model'),
   cancelDownload: () => invoke<void>('cancel_download'),

@@ -7,17 +7,18 @@ use std::{
 };
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     db::{Cell, OutputColumn, WorkbookDb},
     delivery::Mode,
+    diagnostics::{self, Device},
     engine::{Engine, Status},
     error::{AppError, Result},
     history::{self, History},
-    llm::Previous,
+    llm::{Previous, Speed},
     model::{self, ModelStore},
     pipeline::{self, blocking, Request, Step},
     text::Language,
@@ -88,6 +89,15 @@ struct TablePreview {
     columns: Vec<OutputColumn>,
     rows: Vec<Vec<Cell>>,
     row_count: usize,
+}
+
+#[derive(Serialize)]
+pub struct EngineReport {
+    /// Không có khi AI chưa chạy.
+    device: Option<Device>,
+    speed: Option<Speed>,
+    /// Để người dùng chép gửi đi.
+    text: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -212,6 +222,32 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<()> {
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+pub async fn engine_report(app: AppHandle, state: State<'_, AppState>) -> Result<EngineReport> {
+    let (engine, model) = (state.engine.clone(), state.models.current());
+    let version = app.package_info().version.to_string();
+    let home = app.path().home_dir().unwrap_or_default();
+    blocking(move || {
+        let (device, speed) = (engine.device(), engine.speed());
+        let problem = match engine.status() {
+            Status::Failed { detail } => Some(detail),
+            _ => device.as_ref().and_then(|device| device.gpu_problem.clone()),
+        };
+        let model = model.as_ref().map(|model| model.name.as_str());
+        let text = diagnostics::report(&version, model, device.as_ref(), speed, problem.as_deref());
+        let text = diagnostics::hide_home(&text, &home.to_string_lossy());
+        Ok(EngineReport { device, speed, text })
+    })
+    .await
+}
+
+/// Giữ chỗ như một câu hỏi, vì hai việc cùng lúc sẽ làm sai số đo.
+#[tauri::command]
+pub async fn measure_speed(state: State<'_, AppState>) -> Result<Speed> {
+    let _slot = Slot::take(&state.task)?;
+    state.engine.measure().await
 }
 
 #[tauri::command]

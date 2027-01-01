@@ -3,6 +3,7 @@ mod commands;
 mod csv_file;
 mod db;
 mod delivery;
+mod diagnostics;
 mod engine;
 mod error;
 mod excel;
@@ -69,6 +70,8 @@ pub fn run() {
             commands::engine_status,
             commands::model_status,
             commands::start_engine,
+            commands::engine_report,
+            commands::measure_speed,
             commands::download_model,
             commands::cancel_download,
             commands::choose_model,

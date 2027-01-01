@@ -9,6 +9,19 @@ export const en: Messages = {
     stopped: 'AI not running',
     failed: 'AI error',
     restart: 'Restart',
+    runsOn: 'Runs on',
+    gpu: (name) => `GPU ${name}`,
+    cpu: 'CPU',
+    gpuProblem:
+      'The AI could not run on the GPU, so the app switched to the CPU. Answers will be slower. Try updating your graphics driver, then reopen the app.',
+    speed: 'Speed',
+    speedValue: (read, write) => `reads ${read}, writes ${write} tokens/s`,
+    measure: 'Measure speed',
+    measuring: 'Measuring…',
+    copy: 'Copy report',
+    copied: 'Report copied. It contains no data from your files.',
+    copyFailed: 'Could not copy. Open "View report" and copy it by hand.',
+    report: 'View report',
   },
 
   setup: {
