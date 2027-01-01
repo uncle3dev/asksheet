@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { getVersion } from '@tauri-apps/api/app'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { computed, ref, useTemplateRef } from 'vue'
 import { FONT, useAppearance, ZOOM } from '../composables/useAppearance'
@@ -6,6 +7,7 @@ import { useChat } from '../composables/useChat'
 import { useSidecarStatus } from '../composables/useSidecarStatus'
 import { useThinking } from '../composables/useThinking'
 import { useToast } from '../composables/useToast'
+import { useUpdate } from '../composables/useUpdate'
 import { errorText, t } from '../i18n'
 import { api, toAppError, type ModelStatus } from '../lib/api'
 import { formatGb } from '../lib/format'
@@ -40,6 +42,14 @@ const { thinking } = useThinking()
 const { busy } = useChat()
 const { restart } = useSidecarStatus()
 const { show } = useToast()
+const { state: updateState, visible: updateVisible, check: checkUpdate } = useUpdate()
+const version = ref('')
+
+/** Có bản mới thì thanh thông báo hiện ở đầu cửa sổ, nên đóng hộp thoại cho thấy. */
+async function lookForUpdate() {
+  await checkUpdate(true)
+  if (updateVisible.value) dialog.value?.close()
+}
 
 async function refreshModel() {
   model.value = (await api.modelStatus()).current
@@ -63,6 +73,7 @@ async function chooseModel() {
 
 async function open() {
   dialog.value?.showModal()
+  version.value = await getVersion()
   await refreshModel()
 }
 
@@ -151,6 +162,16 @@ defineExpose({ open })
           {{ t.settings.modelDefault }}
         </button>
       </div>
+    </section>
+    <section class="mt-6 flex items-center justify-between gap-4 border-t border-line pt-5">
+      <p class="select-text">{{ t.update.current(version) }}</p>
+      <button
+        class="rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken disabled:opacity-40"
+        :disabled="updateState !== 'idle'"
+        @click="lookForUpdate"
+      >
+        {{ updateState === 'checking' ? t.update.checking : t.update.check }}
+      </button>
     </section>
   </dialog>
 </template>

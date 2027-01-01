@@ -38,6 +38,10 @@ There is no ready-made macOS installer. On a Mac with Apple silicon, [build the 
 
 The installers are not signed with a paid certificate, so Windows warns you the first time. Click **More info → Run anyway**.
 
+### Updates
+
+Download the new version from the [Releases page](https://github.com/uncle3dev/asksheet/releases/latest) and install it over the old one. Your chats and the AI model are kept.
+
 ### Computers without internet access
 
 Place the `.gguf` model file next to the app (or in a `models` subfolder), or choose **I already have a .gguf file** on the setup screen.
@@ -113,8 +117,10 @@ src-tauri/
   src/sheets.rs         Picks the sheets to use in large workbooks
   src/delivery.rs       Answer in the chat or create a file
   src/pipeline.rs       Question → SQL → one automatic repair → answer or new file
+  src/update.rs         Finds, downloads and installs new versions
   src/commands.rs       Commands called by the interface
 scripts/fetch-sidecar.mjs    Downloads llama-server (pinned version and SHA-256)
+scripts/update-manifest.sh   Signs the installers and writes latest.json
 .github/workflows/build.yml  Tests, builds for Windows, tag and release
 ```
 
@@ -125,6 +131,20 @@ Every push to `main` runs the tests, builds the Windows installers, then creates
 The version is the `<major>.<minor>` from `package.json` plus the workflow run number, for example `v0.1.27`. To move to `0.2.x`, change `version` in `package.json`. To push without releasing, add `[skip ci]` to the commit message.
 
 The release notes list every commit since the previous release, so write commit titles that make sense to users. The app shows the same list when it offers the update.
+
+### In-app updates
+
+The app can find, download and install new versions by itself, but this is off until a signing key is set up: `plugins.updater.pubkey` is empty.
+
+The app only installs updates signed with the private key that matches `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`. The release job needs that key as the repository secret `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if it has a password); without it, the installers are still released but without the update files.
+
+To turn it on, create a key pair, put the public key in `pubkey` and add the secret. In a fork, also replace `endpoints`. Versions released before that have to be updated by hand once.
+
+```bash
+npm run tauri signer generate -- -w ~/.tauri/asksheet.key
+```
+
+Back up the private key. If it is lost, installed copies cannot be updated any more and users have to download the next version themselves.
 
 ## License
 

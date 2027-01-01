@@ -119,6 +119,20 @@ export const vi = {
     modelHint: 'AskSheet được kiểm tra với Gemma 4 E4B. Model khác có thể trả lời kém chính xác hơn hoặc cần nhiều RAM hơn.',
   },
 
+  update: {
+    available: (version: string) => `Đã có bản mới ${version}`,
+    install: 'Cập nhật',
+    later: 'Để sau',
+    whatsNew: 'Có gì mới',
+    waiting: 'Đợi việc đang chạy xong rồi cập nhật.',
+    downloading: (percent: string) => `Đang tải bản mới… ${percent}`,
+    installing: 'Đang cài đặt, app sẽ tự mở lại…',
+    current: (version: string) => `Phiên bản ${version}`,
+    check: 'Kiểm tra bản mới',
+    checking: 'Đang kiểm tra…',
+    upToDate: 'Bạn đang dùng bản mới nhất.',
+  },
+
   steps: {
     reading: 'Đang đọc file & phân tích cấu trúc…',
     thinking: 'Đang suy luận câu lệnh SQL (AI)…',
@@ -170,6 +184,10 @@ export type Messages = typeof vi
 export type ErrorTexts = Record<string, string | ((params: Record<string, string>) => string)>
 
 export const viErrors: ErrorTexts = {
+  update_off: 'Bản này chưa bật tự cập nhật. Bạn xem bản mới ở trang Releases của AskSheet trên GitHub nhé.',
+  update_check: 'Chưa kiểm tra được bản mới. Bạn xem lại kết nối mạng rồi thử lại nhé.',
+  update_download: 'Chưa tải được bản mới. Bạn xem lại kết nối mạng rồi thử lại nhé.',
+  update_install: 'Chưa cài được bản mới, app vẫn giữ bản đang dùng. Bạn thử lại nhé.',
   file_missing: 'Không tìm thấy file. Có thể file đã bị đổi tên, di chuyển hoặc xoá.',
   file_unsupported: 'AskSheet chỉ đọc được file Excel (.xlsx, .xls, .xlsm, .xlsb) và file .csv.',
   file_read: 'Không đọc được file này. Bạn thử mở bằng Excel rồi lưu lại dưới dạng .xlsx nhé.',

@@ -117,6 +117,20 @@ export const en: Messages = {
     modelHint: 'AskSheet is tested with Gemma 4 E4B. Other models may be less accurate or need more memory.',
   },
 
+  update: {
+    available: (version) => `Version ${version} is available`,
+    install: 'Update',
+    later: 'Later',
+    whatsNew: "What's new",
+    waiting: 'You can update when the current task finishes.',
+    downloading: (percent) => `Downloading the update… ${percent}`,
+    installing: 'Installing. The app will reopen by itself…',
+    current: (version) => `Version ${version}`,
+    check: 'Check for updates',
+    checking: 'Checking…',
+    upToDate: 'You have the latest version.',
+  },
+
   steps: {
     reading: 'Reading the file & its structure…',
     thinking: 'Working out the SQL query (AI)…',
@@ -164,6 +178,10 @@ export const en: Messages = {
 }
 
 export const enErrors: ErrorTexts = {
+  update_off: 'This version cannot update itself yet. Look for new versions on the AskSheet Releases page on GitHub.',
+  update_check: 'Could not check for updates. Check your internet connection and try again.',
+  update_download: 'Could not download the update. Check your internet connection and try again.',
+  update_install: 'Could not install the update. Your current version is unchanged. Please try again.',
   file_missing: 'File not found. It may have been renamed, moved or deleted.',
   file_unsupported: 'AskSheet can only read Excel files (.xlsx, .xls, .xlsm, .xlsb) and .csv files.',
   file_read: 'This file could not be read. Try opening it in Excel and saving it as .xlsx.',

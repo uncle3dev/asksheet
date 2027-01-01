@@ -38,5 +38,13 @@
     ],
     "externalBin": ["binaries/llama-server"],
     "resources": { "licenses/llama.cpp.txt": "LICENSE-llama.cpp.txt" }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/uncle3dev/asksheet/releases/latest/download/latest.json"],
+      "pubkey": "",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
   }
 }

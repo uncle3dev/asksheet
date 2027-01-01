@@ -115,12 +115,31 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      # Chỉ cần lệnh ký của Tauri; không cho gói nào chạy script lúc cài.
+      - run: npm ci --ignore-scripts
+      # Khoá riêng chỉ có mặt ở đúng bước này, không ở job build nơi mã của bên thứ ba được chạy.
+      - name: Ký bản cập nhật
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # Chưa có khoá thì vẫn phát hành bộ cài, chỉ là app không tự cập nhật được.
+          if [[ -z $TAURI_SIGNING_PRIVATE_KEY ]]; then
+            echo "::warning::Chưa có secret TAURI_SIGNING_PRIVATE_KEY: bản này không có phần tự cập nhật"
+          else
+            bash scripts/update-manifest.sh dist > latest.json
+          fi
       - name: Phát hành
         run: |
           # Artifact giữ nguyên thư mục con nsis/ và msi/; gh chỉ nhận file, không nhận thư mục.
           mapfile -t files < <(find dist -type f \( -name '*.exe' -o -name '*.msi' \) | sort)
           printf '%s\n' "${files[@]}"
           [[ ${#files[@]} -eq 2 ]] || { echo "::error::Cần đúng 2 bộ cài (.exe và .msi), có ${#files[@]}"; exit 1; }
+          if [[ -f latest.json ]]; then files+=(latest.json); fi
           # Chạy lại một lần build cũ thì cập nhật Release đã có thay vì báo lỗi trùng tag.
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber

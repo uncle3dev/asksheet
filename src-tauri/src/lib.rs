@@ -16,6 +16,7 @@ mod names;
 mod pipeline;
 mod sheets;
 mod text;
+mod update;
 
 use tauri::{Manager, RunEvent};
 
@@ -37,6 +38,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(update::PendingUpdate::default())
         .setup(|app| {
             // Thư mục Local (không phải Roaming): model vài GB không nên đồng bộ theo tài khoản.
             let app_data = app.path().app_local_data_dir()?;
@@ -79,6 +82,8 @@ pub fn run() {
             commands::load_chats,
             commands::save_chat,
             commands::delete_chat,
+            update::check_update,
+            update::install_update,
         ]);
     #[cfg(target_os = "macos")]
     let builder = builder.menu(|app| menu::build(app, Default::default()));

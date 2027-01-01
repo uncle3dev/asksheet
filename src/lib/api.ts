@@ -73,7 +73,15 @@ export interface ModelProgress {
   total: number
 }
 
+export interface AvailableUpdate {
+  version: string
+  /** Danh sách thay đổi dạng Markdown. */
+  notes: string
+}
+
 export const api = {
+  checkUpdate: () => invoke<AvailableUpdate | null>('check_update'),
+  installUpdate: () => invoke<void>('install_update'),
   engineStatus: () => invoke<EngineStatus>('engine_status'),
   startEngine: () => invoke<void>('start_engine'),
   modelStatus: () => invoke<ModelStatus>('model_status'),
@@ -103,6 +111,8 @@ export const api = {
 }
 
 export const on = {
+  updateProgress: (handler: (progress: { done: number; total: number | null }) => void): Promise<UnlistenFn> =>
+    listen<{ done: number; total: number | null }>('update-progress', (event) => handler(event.payload)),
   engineStatus: (handler: (status: EngineStatus) => void): Promise<UnlistenFn> =>
     listen<EngineStatus>('engine-status', (event) => handler(event.payload)),
   modelProgress: (handler: (progress: ModelProgress) => void): Promise<UnlistenFn> =>

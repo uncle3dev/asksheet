@@ -1,13 +1,20 @@
 <script setup lang="ts">
 import { useToast } from '../composables/useToast'
+import { useUpdate } from '../composables/useUpdate'
 import { t } from '../i18n'
 import Icon from './Icon.vue'
 
 const { toasts, dismiss } = useToast()
+/** Thanh báo bản mới đẩy tiêu đề xuống; thông báo không được che nút Cài đặt. */
+const { visible: updateVisible } = useUpdate()
 </script>
 
 <template>
-  <div class="pointer-events-none fixed top-14 right-4 z-50 flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2" role="status">
+  <div
+    :class="updateVisible ? 'top-26' : 'top-14'"
+    class="pointer-events-none fixed right-4 z-50 flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-2"
+    role="status"
+  >
     <div
       v-for="toast in toasts"
       :key="toast.id"
