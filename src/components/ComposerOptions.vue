@@ -2,6 +2,7 @@
 import { ANSWER_MODES, useAnswerMode } from '../composables/useAnswerMode'
 import { useThinking } from '../composables/useThinking'
 import { t } from '../i18n'
+import FileKindPicker from './FileKindPicker.vue'
 import Icon from './Icon.vue'
 
 const { thinking } = useThinking()
@@ -33,4 +34,6 @@ const { mode } = useAnswerMode()
       </label>
     </fieldset>
   </div>
+  <!-- Tự tạo file mỗi câu thì phải chọn kiểu file trước khi hỏi. -->
+  <FileKindPicker v-if="mode === 'file'" class="mt-2" />
 </template>

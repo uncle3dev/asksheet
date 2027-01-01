@@ -110,9 +110,16 @@ impl Engine {
         self.set_status(Status::Stopped);
     }
 
+    /// Dùng model của bên thứ ba: tắt AI trên máy để trả lại RAM và GPU, app vẫn sẵn sàng nhận câu hỏi.
+    pub fn unload(&self) {
+        self.stop();
+        self.kill_leftover();
+        self.set_status(Status::Ready);
+    }
+
     /// AI đang chạy bằng gì; chưa biết khi model còn đang nạp.
     pub fn device(&self) -> Option<Device> {
-        if self.status() != Status::Ready {
+        if self.status() != Status::Ready || self.lock().is_none() {
             return None;
         }
         let log = fs::read(&self.log_file).unwrap_or_default();

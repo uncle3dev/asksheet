@@ -19,7 +19,12 @@ export interface FileInfo {
   path: string
   name: string
   sheets: SheetInfo[]
+  /** Chỉ có ở file app tạo ra: kiểu file thật sự làm được. */
+  kind?: FileKind
 }
+
+/** values: chỉ có số; copy: công thức kèm bản sao Sheet dữ liệu; link: công thức trỏ tới file gốc. */
+export type FileKind = 'values' | 'copy' | 'link'
 
 export type CellValue = string | number | boolean | null
 export type ColumnFormat = 'plain' | 'integer' | 'decimal' | 'date' | 'datetime'
@@ -31,6 +36,32 @@ export interface TablePreview {
   /** Chỉ là phần xem trước; dữ liệu đầy đủ nằm trong file Excel. */
   rows: CellValue[][]
   rowCount: number
+  /** Bậc của từng dòng trong bảng báo cáo: 0 là tổng cộng. Đoạn chat lưu từ bản cũ không có. */
+  levels?: number[]
+  /** Số bậc nhóm; dòng có bậc nhỏ hơn là dòng tổng. */
+  depth?: number
+}
+
+/** Số token đã dùng khi hỏi model của bên thứ ba. */
+export interface Usage {
+  read: number
+  cached: number
+  written: number
+}
+
+/** Model của bên thứ ba. Khoá không bao giờ được gửi lại cho giao diện. */
+export interface Provider {
+  baseUrl: string
+  model: string
+  context: number | null
+  active: boolean
+}
+
+export interface RemoteModel {
+  id: string
+  context: number | null
+  /** USD cho một triệu token đọc vào và viết ra. */
+  price: [number, number] | null
 }
 
 export interface QueryResult {
@@ -47,6 +78,8 @@ export interface QueryResult {
   sourceSheets?: string[]
   /** null khi trả lời ngay trong chat; người dùng vẫn xuất ra sau được. */
   file: FileInfo | null
+  /** null khi dùng model trên máy. */
+  usage?: Usage | null
 }
 
 /** Câu đã hỏi trước đó, để AI hiểu các câu nối tiếp như "cho thêm nhân viên". */
@@ -101,15 +134,27 @@ export const api = {
   chooseModel: (path: string) => invoke<void>('choose_model', { path }),
   useDefaultModel: () => invoke<void>('use_default_model'),
   inspectFile: (path: string) => invoke<FileInfo>('inspect_file', { path }),
-  runQuery: (taskId: string, path: string, question: string, previous: PreviousQuestion[], mode: AnswerMode) =>
-    invoke<QueryResult>('run_query', { taskId, path, question, previous, mode }),
-  exportAnswer: (path: string, question: string, result: QueryResult) =>
+  providerStatus: () => invoke<Provider | null>('provider_status'),
+  providerModels: (baseUrl: string, apiKey: string | null) =>
+    invoke<{ baseUrl: string; models: RemoteModel[] }>('provider_models', { baseUrl, apiKey }),
+  useProvider: (provider: Provider, apiKey: string | null) => invoke<void>('use_provider', { provider, apiKey }),
+  useLocalModel: (forget: boolean) => invoke<void>('use_local_model', { forget }),
+  runQuery: (
+    taskId: string,
+    path: string,
+    question: string,
+    previous: PreviousQuestion[],
+    mode: AnswerMode,
+    fileKind: FileKind,
+  ) => invoke<QueryResult>('run_query', { taskId, path, question, previous, mode, fileKind }),
+  exportAnswer: (path: string, question: string, result: QueryResult, fileKind: FileKind) =>
     invoke<FileInfo>('export_answer', {
       path,
       question,
       sql: result.sql,
       comments: result.comments,
       analyzed: result.analyzedSheet !== null,
+      fileKind,
     }),
   cancelQuery: () => invoke<void>('cancel_query'),
   openFile: (path: string) => invoke<void>('open_file', { path }),

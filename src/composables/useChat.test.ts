@@ -17,6 +17,7 @@ const result = (name: string | null): QueryResult => ({
 let saved: Record<string, Record<string, unknown>>
 let inspectError: unknown
 let reply: (args: Record<string, unknown>) => unknown
+let exported: unknown[]
 
 /** Trạng thái nằm ở cấp module nên mỗi test nạp lại từ đầu. */
 async function setup() {
@@ -34,12 +35,14 @@ beforeEach(() => {
   clearMocks()
   saved = {}
   inspectError = null
+  exported = []
+  localStorage.removeItem('asksheet.file-kind')
   mockIPC((command, args) => {
     const payload = args as Record<string, unknown>
     if (command === 'inspect_file' && inspectError) return Promise.reject(inspectError)
     if (command === 'inspect_file') return file(String(payload.path).split('/').pop()!)
     if (command === 'run_query') return reply(payload)
-    if (command === 'export_answer') return file('xuat.xlsx')
+    if (command === 'export_answer') return (exported.push(payload.fileKind), { ...file('xuat.xlsx'), kind: 'copy' })
     if (command === 'load_chats') return Object.values(structuredClone(saved))
     if (command === 'save_chat') return void (saved[String(payload.id)] = JSON.parse(JSON.stringify(payload.chat)))
     if (command === 'delete_chat') return void delete saved[String(payload.id)]
@@ -253,4 +256,30 @@ test('gửi kèm kiểu kết quả đang chọn và nhớ qua lần mở sau', 
   const again = (await import('./useAnswerMode')).useAnswerMode()
   expect(again.mode.value).toBe('answer')
   localStorage.clear()
+})
+
+test('xuất file theo kiểu đã chọn, xuất lại được kiểu khác và nhớ cho lần sau', async () => {
+  const { chat, files } = await setup()
+  const { useFileKind } = await import('./useFileKind')
+  const { kind, hasFormulas } = useFileKind()
+  await files.importFile('/d/goc.xlsx')
+  let asked: unknown
+  reply = ({ fileKind }) => ((asked = fileKind), result(null))
+  await chat.ask('câu 1')
+  expect(asked).toBe('values')
+
+  const turn = chat.turns.value[0]!
+  hasFormulas.value = true
+  expect(kind.value).toBe('copy')
+  await chat.exportFile(turn)
+  kind.value = 'link'
+  await chat.exportFile(turn)
+  expect(exported).toEqual(['copy', 'link'])
+  // App chỉ làm được bản chép: giao diện dựa vào hai giá trị này để báo.
+  expect([turn.wantedKind, turn.result?.file?.kind]).toEqual(['link', 'copy'])
+
+  hasFormulas.value = false
+  hasFormulas.value = true
+  expect(kind.value).toBe('link')
+  expect(localStorage.getItem('asksheet.file-kind')).toBe('link')
 })

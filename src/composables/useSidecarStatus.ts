@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { useProvider } from './useProvider'
 import { api, on, toAppError, type AppError, type EngineStatus, type ModelProgress } from '../lib/api'
 
 const engine = ref<EngineStatus>({ state: 'stopped' })
@@ -20,7 +21,22 @@ export function useSidecarStatus() {
     engine.value = await api.engineStatus()
     const status = await api.modelStatus()
     modelSize.value = status.size
-    modelInstalled.value = status.current !== null
+    const { remote, refresh } = useProvider()
+    await refresh()
+    // Dùng model qua API thì không cần tải model về máy.
+    modelInstalled.value = status.current !== null || remote.value !== null
+  }
+
+  /** Vừa chuyển sang model qua API: bỏ luôn việc tải model đang dở, phần đã tải vẫn giữ. */
+  async function enterRemote() {
+    if (downloading.value) await api.cancelDownload()
+    modelInstalled.value = true
+  }
+
+  /** Quay về AI trên máy; chưa có model thì về màn hình tải. */
+  async function enterLocal() {
+    modelInstalled.value = (await api.modelStatus()).current !== null
+    if (modelInstalled.value) await restart()
   }
 
   async function restart() {
@@ -75,5 +91,7 @@ export function useSidecarStatus() {
     download,
     pause: api.cancelDownload,
     useExisting,
+    enterRemote,
+    enterLocal,
   }
 }

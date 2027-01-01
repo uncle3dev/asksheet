@@ -1,11 +1,14 @@
 //! Phân tích tổng quan: app tự chọn cột và tính số bằng SQL cố định, AI chỉ viết nhận xét.
 //! Model nhỏ hay bịa số, nên câu nhận xét nào có số không nằm trong bảng sẽ bị bỏ.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
+
+use regex::Regex;
 
 use crate::{
-    db::{Cell, ColumnRole, QueryOutput, Table, WorkbookDb},
+    db::{Cell, ColumnFormat, ColumnRole, QueryOutput, Table, WorkbookDb},
     error::Result,
+    report::Fact,
     text::{fold, mentions_blanks, Language},
     sheets::is_unnamed,
 };
@@ -167,8 +170,9 @@ impl QueryOutput {
         let names: Vec<_> = self.columns.iter().map(|c| c.name.as_str()).collect();
         let mut out = names.join(" | ") + "\n";
         for row in &self.rows {
-            let cells = row.iter().map(|cell| match cell {
+            let cells = row.iter().zip(&self.columns).map(|(cell, column)| match cell {
                 Cell::Null => empty_group(language).into(),
+                Cell::Int(value) if *value >= 10_000 && column.format == ColumnFormat::Plain => value.to_string(),
                 // Năm, mã số: để nguyên, "2.026" là sai.
                 Cell::Int(value) if (1900..2100).contains(value) => value.to_string(),
                 _ => show(cell, language),
@@ -185,10 +189,141 @@ pub fn trusted_answer(reply: &str, table: &str, question: &str, rows: usize) -> 
     let has_blanks = mentions_blanks(table) || mentions_blanks(question);
     let lines = reply.lines().map(|line| line.trim().trim_start_matches(['-', '*', '•', '#']).trim().replace("**", ""));
     let trusted = lines.filter(|line| {
-        !line.is_empty() && numbers(line).all(|n| known.contains(&n)) && (has_blanks || !mentions_blanks(line))
+        let found = numbers(line).all(|n| known.contains(&n)) && (has_blanks || !mentions_blanks(line));
+        !line.is_empty() && found && !complains(line) && !(rows > 1 && denies(line))
     });
     // Chỉ có một con số thì mọi câu sau câu đầu đều là lời thừa.
     trusted.take(if rows == 1 { 1 } else { 5 }).collect()
+}
+
+/// Chê bảng thiếu cột: điều kiện lọc không hiện thành cột nhưng app đã lọc rồi.
+fn complains(line: &str) -> bool {
+    let text = fold(line);
+    let signs = ["bang khong co", "bang hien chi", "chua xac dinh", "khong xac dinh duoc", "khong the xac dinh", "table does not", "cannot be determined"];
+    signs.iter().any(|sign| contains_words(&text, sign))
+}
+
+/// "Không có chi nhánh nào..." trong khi bảng bên cạnh có nhiều dòng.
+fn denies(line: &str) -> bool {
+    let text = fold(line);
+    let none = text.starts_with("khong co ") && (contains_words(&text, "nao") || contains_words(&text, "so lieu") || contains_words(&text, "du lieu"));
+    none || ["khong tim thay ", "there are no ", "there is no "].iter().any(|start| text.starts_with(start))
+}
+
+/// Chỗ ngắt vế câu; dấu phẩy trong "111,17" không tính.
+static CLAUSES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,;] | con | trong khi | while | but ").unwrap());
+
+/// Lời nhận xét nhắc tên nhóm nào thì con số đi kèm phải đúng là của nhóm đó, và "cao nhất" phải đúng là cao nhất.
+pub fn agrees(line: &str, question: &str, facts: &[Fact], language: Language) -> bool {
+    let mut text = fold(line);
+    let mut labels: Vec<(usize, &Fact)> = Vec::new();
+    let mut known: Vec<(&Fact, String)> = facts.iter().map(|fact| (fact, fold(&fact.label))).collect();
+    // Tên dài trước, để "Vision 125" không bị hiểu là "Vision".
+    known.sort_by_key(|(_, label)| std::cmp::Reverse(label.len()));
+    for (fact, label) in known.iter().filter(|(fact, label)| !fact.family.is_empty() && label.chars().any(char::is_alphabetic)) {
+        while let Some(at) = text.match_indices(label.as_str()).map(|(at, _)| at).find(|&at| {
+            let whole = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+            whole(text[..at].chars().next_back()) && whole(text[at + label.len()..].chars().next())
+        }) {
+            // "Nhóm xe 30-60 ngày": gọi nhầm tên của cách chia nhóm khác.
+            let before = text[..at].trim_end();
+            let called = |family: &str| before.ends_with(fold(family).as_str());
+            if !called(&fact.family) && facts.iter().any(|f| !f.family.is_empty() && f.family != fact.family && called(&f.family)) {
+                return false;
+            }
+            labels.push((at, fact));
+            text.replace_range(at..at + label.len(), &"_".repeat(label.len()));
+        }
+    }
+    labels.sort_by_key(|(at, _)| *at);
+    let mut named: Vec<&Fact> = Vec::new();
+    for (_, fact) in &labels {
+        if !named.contains(fact) {
+            named.push(fact);
+        }
+    }
+    let shown = |fact: &Fact| fact.values.iter().flat_map(|v| numbers(&format_number(*v, language)).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let free: HashSet<String> = facts.iter().filter(|f| f.family.is_empty()).flat_map(shown).chain(numbers(&fold(question))).collect();
+    let used: Vec<String> = numbers(&text).collect();
+    if named.is_empty() {
+        return true;
+    }
+    if !used.iter().all(|n| free.contains(n) || named.iter().any(|fact| shown(fact).contains(n))) {
+        return false;
+    }
+    let own: Vec<&String> = used.iter().filter(|n| !free.contains(*n)).collect();
+    if own.len() == named.len() && !own.iter().zip(&named).all(|(n, fact)| shown(fact).contains(n)) {
+        return false;
+    }
+    // "Wave thấp nhất, còn SH có 76": xét riêng từng vế, vì vế sau có thể cho thấy vế trước sai.
+    let one_family = named.iter().all(|fact| fact.family == named[0].family);
+    let mut from = 0;
+    let mut clauses = Vec::new();
+    if one_family {
+        for (at, mark) in CLAUSES.find_iter(&text).map(|m| (m.start(), m.as_str().len())) {
+            clauses.push(from..at);
+            from = at + mark;
+        }
+    }
+    clauses.push(from..text.len());
+    clauses.into_iter().all(|clause| {
+        let says = |words: &[&str]| words.iter().any(|word| contains_words(&text[clause.clone()], word));
+        let most = says(&["cao nhat", "nhieu nhat", "lon nhat", "dan dau", "highest", "most", "largest", "leads"]);
+        let least = says(&["thap nhat", "it nhat", "nho nhat", "lowest", "fewest", "least", "smallest"]);
+        let here: Vec<&Fact> = labels.iter().filter(|(at, _)| clause.contains(at)).map(|(_, fact)| *fact).collect();
+        let [fact] = here[..] else { return true };
+        let [value] = fact.values[..] else { return true };
+        let family = || facts.iter().filter(|f| f.family == fact.family).filter_map(|f| f.values.first().copied());
+        match (most, least) {
+            (true, false) => family().all(|other| other <= value),
+            (false, true) => family().all(|other| other >= value),
+            _ => true,
+        }
+    })
+}
+
+/// Câu trả lời do app tự viết, khi AI không viết được câu nào đúng.
+pub fn plain_answer(facts: &[Fact], language: Language) -> Vec<String> {
+    let show = |value: f64| format_number(value, language);
+    let mut lines = Vec::new();
+    let mut families: Vec<&str> = Vec::new();
+    for fact in facts {
+        if !families.contains(&fact.family.as_str()) {
+            families.push(&fact.family);
+        }
+    }
+    for family in families {
+        let all: Vec<(&str, f64)> = facts.iter().filter(|f| f.family == family).filter_map(|f| Some((f.label.as_str(), *f.values.first()?))).collect();
+        let (Some(top), Some(low)) = (all.iter().max_by(|a, b| a.1.total_cmp(&b.1)), all.iter().min_by(|a, b| a.1.total_cmp(&b.1))) else { continue };
+        lines.push(if family.is_empty() {
+            format!("{}: {}.", top.0, show(top.1))
+        } else {
+            language.pick(
+                format!("{family}: cao nhất là {} ({}), thấp nhất là {} ({}).", top.0, show(top.1), low.0, show(low.1)),
+                format!("{family}: highest is {} ({}), lowest is {} ({}).", top.0, show(top.1), low.0, show(low.1)),
+            )
+        });
+    }
+    lines
+}
+
+/// Các con số của bảng báo cáo viết thành từng dòng "tên: số", dễ đọc đúng hơn bảng chéo.
+pub fn facts_text(facts: &[Fact], measures: &[String], language: Language) -> String {
+    let mut out = String::new();
+    let mut family = "";
+    for fact in facts {
+        if fact.family != family {
+            out += &format!("\n{} {}:\n", language.pick("Theo", "By"), fact.family);
+            family = &fact.family;
+        }
+        let several = fact.values.len() > 1;
+        let values = fact.values.iter().enumerate().map(|(i, v)| match measures.get(i).filter(|_| several) {
+            Some(name) => format!("{name} {}", format_number(*v, language)),
+            None => format_number(*v, language),
+        });
+        out += &format!("{}: {}\n", fact.label, values.collect::<Vec<_>>().join("; "));
+    }
+    out
 }
 
 impl Analysis {
@@ -290,7 +425,7 @@ fn measure_rank(name: &str) -> usize {
     rank(name, &order) + last
 }
 
-fn group_rank(name: &str) -> usize {
+pub fn group_rank(name: &str) -> usize {
     rank(name, &[
         "chi nhanh", "cnbh", "cua hang", "khu vuc", "nhom", "loai", "kenh", "san pham", "nhan vien", "khach hang",
         "branch", "store", "region", "category", "type", "channel", "product", "employee", "customer"])
@@ -403,7 +538,7 @@ fn month_facts(output: &QueryOutput, language: Language) -> Vec<String> {
     facts
 }
 
-fn number(cell: &Cell) -> Option<f64> {
+pub fn number(cell: &Cell) -> Option<f64> {
     match cell {
         Cell::Int(value) => Some(*value as f64),
         Cell::Float(value) => Some(*value),
@@ -411,12 +546,12 @@ fn number(cell: &Cell) -> Option<f64> {
     }
 }
 
-fn show(cell: &Cell, language: Language) -> String {
+pub fn show(cell: &Cell, language: Language) -> String {
     number(cell).map_or_else(|| cell.clone().plain(), |value| format_number(value, language))
 }
 
 /// 1234567.5 → "1.234.567,5" (tiếng Anh: "1,234,567.5").
-fn format_number(value: f64, language: Language) -> String {
+pub fn format_number(value: f64, language: Language) -> String {
     let (group, point) = language.pick(('.', ','), (',', '.'));
     let text = format!("{:.2}", value.abs());
     let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));

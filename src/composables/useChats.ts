@@ -1,6 +1,6 @@
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { errorText } from '../i18n'
-import { api, toAppError, type AppError, type FileInfo, type QueryResult, type Step } from '../lib/api'
+import { api, toAppError, type AppError, type FileInfo, type FileKind, type QueryResult, type Step } from '../lib/api'
 import { useToast } from './useToast'
 
 export interface Turn {
@@ -16,6 +16,8 @@ export interface Turn {
   result?: QueryResult
   /** Đang xuất câu trả lời trong chat ra Excel. */
   exporting?: boolean
+  /** Kiểu file người dùng chọn cho file đang có; file thật sự làm được có thể khác. */
+  wantedKind?: FileKind
   error?: AppError
 }
 

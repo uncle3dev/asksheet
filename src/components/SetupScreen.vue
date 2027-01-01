@@ -6,6 +6,7 @@ import { useSidecarStatus } from '../composables/useSidecarStatus'
 import { errorText, t } from '../i18n'
 import { formatGb } from '../lib/format'
 import LanguageSwitch from './LanguageSwitch.vue'
+import ProviderPanel from './ProviderPanel.vue'
 import TechnicalDetail from './TechnicalDetail.vue'
 
 const { modelSize, progress, downloading, downloadError, download, pause, useExisting } = useSidecarStatus()
@@ -38,11 +39,14 @@ async function chooseExisting() {
   if (path) await useExisting(path)
 }
 
+/** Máy yếu hoặc không muốn tải 5 GB thì dùng model qua API. */
+const choosingProvider = ref(false)
+
 onMounted(begin)
 </script>
 
 <template>
-  <main class="mx-auto flex h-full max-w-xl flex-col justify-center gap-6 p-8">
+  <main class="mx-auto flex min-h-full max-w-xl flex-col justify-center gap-6 p-8">
     <!-- Chưa vào được Cài đặt khi model còn đang tải, nên cho đổi ngôn ngữ ngay ở đây. -->
     <LanguageSwitch class="self-end" />
     <div class="space-y-3">
@@ -89,6 +93,14 @@ onMounted(begin)
       <button class="rounded-lg px-4 py-2 text-muted hover:bg-sunken hover:text-ink" @click="chooseExisting">
         {{ t.setup.chooseFile }}
       </button>
+      <button
+        class="rounded-lg px-4 py-2 text-muted hover:bg-sunken hover:text-ink"
+        :aria-expanded="choosingProvider"
+        @click="choosingProvider = !choosingProvider"
+      >
+        {{ t.provider.setup }}
+      </button>
     </div>
+    <ProviderPanel v-if="choosingProvider" />
   </main>
 </template>

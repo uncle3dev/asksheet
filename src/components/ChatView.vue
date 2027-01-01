@@ -6,6 +6,7 @@ import { useChat } from '../composables/useChat'
 import { useChats } from '../composables/useChats'
 import { useFileContext } from '../composables/useFileContext'
 import { useNotify } from '../composables/useNotify'
+import { hostOf, useProvider } from '../composables/useProvider'
 import { useSidecarStatus } from '../composables/useSidecarStatus'
 import { useToast } from '../composables/useToast'
 import { t } from '../i18n'
@@ -20,6 +21,7 @@ const { turns, busy, init, ask } = useChat()
 const { current, init: loadChats } = useChats()
 const { file, importFile } = useFileContext()
 const { engine, restart } = useSidecarStatus()
+const { remote } = useProvider()
 const { askPermission } = useNotify()
 const { show } = useToast()
 
@@ -130,7 +132,10 @@ onUnmounted(() => stopDragging())
               'bg-danger': engine.state === 'failed' || engine.state === 'stopped',
             }"
           />
-          {{ t.engine[engine.state] }}
+          <span v-if="remote" class="max-w-48 truncate" :title="t.provider.using(remote.model, hostOf(remote.baseUrl))">
+            {{ remote.model }}
+          </span>
+          <template v-else>{{ t.engine[engine.state] }}</template>
           <button
             v-if="engine.state === 'failed' || engine.state === 'stopped'"
             class="rounded-md border border-line px-2 py-0.5 text-ink hover:bg-sunken"

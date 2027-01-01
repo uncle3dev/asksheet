@@ -15,13 +15,11 @@ use crate::{
     text::fold,
 };
 
-pub const MAX_PICKED: usize = 3;
+const MAX_PICKED: usize = 3;
 /// Số Sheet thêm vào theo từ trùng với câu hỏi, phòng khi AI chọn sót.
 const MAX_MATCHED: usize = 2;
 /// Khoảng 700 token.
 const SHORT_SHEET_CHARS: usize = 2_000;
-/// Danh mục càng dài thì máy không có GPU rời càng phải chờ lâu.
-pub const MAX_CATALOG_CHARS: usize = 7_000;
 const MAX_HIDDEN_CHARS: usize = 1_500;
 const MAX_NAME_CHARS: usize = 60;
 /// Dòng danh mục ngắn hơn mức này thì không còn chỗ cho tên cột.
@@ -119,11 +117,11 @@ pub fn is_unnamed(name: &str) -> bool {
 /// Thứ tự ưu tiên: Sheet được gọi tên, Sheet AI chọn, rồi Sheet của câu hỏi trước (để hỏi nối tiếp).
 /// Thêm vài Sheet trùng nhiều từ với câu hỏi, phòng khi AI chọn nhầm. Sheet dài chỉ được thêm khi trùng nhiều hơn
 /// mọi Sheet đã chọn, vì mỗi Sheet như vậy bắt máy chậm đọc thêm cả chục giây.
-pub fn choose<'a>(db: &'a WorkbookDb, question: &str, previous: &[Previous], reply: &str) -> Vec<&'a Table> {
+pub fn choose<'a>(db: &'a WorkbookDb, question: &str, previous: &[Previous], reply: &str, most: usize) -> Vec<&'a Table> {
     let tables = &db.tables;
     let mut chosen: Vec<&Table> = named(tables, question);
-    let has_named = !chosen.is_empty();
-    chosen.extend(numbers(reply, tables.len()).into_iter().take(MAX_PICKED).map(|i| &tables[i]));
+    let has_named = !pointed(tables, question).is_empty();
+    chosen.extend(numbers(reply, tables.len()).into_iter().take(most).map(|i| &tables[i]));
     chosen.extend(previous.last().map(|p| db.used_tables(&p.sql)).unwrap_or_default());
     // Người dùng đã nói rõ tên Sheet thì không cần đoán thêm.
     let matched = if has_named { Vec::new() } else { matched(tables, question) };
@@ -138,7 +136,8 @@ pub fn choose<'a>(db: &'a WorkbookDb, question: &str, previous: &[Previous], rep
     chosen
 }
 
-fn named<'a>(tables: &'a [Table], question: &str) -> Vec<&'a Table> {
+/// Các Sheet được gọi đích danh trong câu hỏi.
+pub fn named<'a>(tables: &'a [Table], question: &str) -> Vec<&'a Table> {
     let question = fold(question);
     let found: Vec<(&Table, String)> = tables
         .iter()
@@ -150,6 +149,24 @@ fn named<'a>(tables: &'a [Table], question: &str) -> Vec<&'a Table> {
     // Hỏi "Bán hàng 2025" thì không lấy thêm Sheet "Bán hàng".
     let longest = |name: &str| !found.iter().any(|(_, other)| other != name && contains_words(other, name));
     found.iter().filter(|(_, name)| longest(name)).map(|(table, _)| *table).take(MAX_PICKED).collect()
+}
+
+/// Trong `named`, những Sheet người dùng thật sự chỉ vào: "trong sheet X", "từ X", hoặc viết y hệt tên in hoa như "DATA_TỒN".
+/// "3 nhân viên bán nhiều xe nhất" chỉ nói về nhân viên, không bắt buộc lấy số từ Sheet "NHÂN VIÊN".
+pub fn pointed<'a>(tables: &'a [Table], question: &str) -> Vec<&'a Table> {
+    let plain = fold(question);
+    let mut named = named(tables, question);
+    named.retain(|table| {
+        let name = fold(&table.name);
+        let led = ["sheet ", "trong ", "bang ", "tab ", "tu ", "file ", "from ", "in "];
+        let pointed = led.iter().any(|lead| {
+            let phrase = format!("{lead}{name}");
+            contains_words(&plain, &phrase)
+        });
+        let capitals = !table.name.chars().any(char::is_lowercase) && question.contains(table.name.trim());
+        pointed || capitals
+    });
+    named
 }
 
 /// Một từ: bản bỏ dấu, và bản giữ dấu (không phân biệt "hoà" với "hòa").
@@ -261,7 +278,7 @@ mod tests {
             ("CNBH", &["Mã", "Địa chỉ"]),
             ("Tồn kho", &["Mã hàng", "Số lượng"]),
         ]);
-        let ask = |question: &str, previous: &[Previous], reply: &str| names(&choose(&db, question, previous, reply));
+        let ask = |question: &str, previous: &[Previous], reply: &str| names(&choose(&db, question, previous, reply, 3));
         assert_eq!(ask("doanh thu theo cnbh trong ban hang 2025", &[], "1")[..2], ["Bán hàng 2025", "Bán hàng"]);
         assert_eq!(ask("còn bao nhiêu xe", &[], "4, 3, 99"), ["Tồn kho", "CNBH"]);
         // AI chọn sót thì Sheet trùng từ hiếm vẫn được đưa vào.
@@ -269,6 +286,17 @@ mod tests {
         assert_eq!(ask("tổng số lượng", &[], "không biết")[0], "Tồn kho");
         let before = Previous { question: "x".into(), sql: "SELECT * FROM ton_kho".into() };
         assert_eq!(ask("thêm ngày", &[before], "1")[..2], ["Bán hàng", "Tồn kho"]);
+    }
+
+    #[test]
+    fn a_common_word_is_not_a_sheet_reference() {
+        let db = workbook(&[("NHÂN VIÊN", &["Họ tên", "Lương"]), ("BÁN XE", &["NV bán hàng", "Giá bán"])]);
+        let ask = |question: &str| names(&pointed(&db.tables, question));
+        assert!(ask("3 nhân viên bán được nhiều xe nhất").is_empty());
+        assert_eq!(ask("lương trung bình trong nhan vien"), ["NHÂN VIÊN"]);
+        assert_eq!(ask("NHÂN VIÊN có bao nhiêu dòng"), ["NHÂN VIÊN"]);
+        // Sheet bán xe vẫn được đưa cho AI dù AI chỉ chọn Sheet nhân viên.
+        assert_eq!(choose(&db, "3 nhân viên bán được nhiều xe nhất", &[], "1", 3).len(), 2);
     }
 
     #[test]
@@ -280,7 +308,7 @@ mod tests {
             ("KHO_Nhập", &["Nhóm xe", "Số lượng"]),
             ("Tổng hợp", &long),
         ]);
-        let ask = |question: &str, reply: &str| names(&choose(&db, question, &[], reply));
+        let ask = |question: &str, reply: &str| names(&choose(&db, question, &[], reply, 3));
         // AI chọn nhầm Sheet tồn kho thì Sheet nhập, vốn ngắn, vẫn được đưa vào.
         assert_eq!(ask("số lượng xe nhập theo nhóm xe", "1"), ["KHO_TỒN", "KHO_Nhập"]);
         assert_eq!(ask("báo cáo nhóm xe nhập", "2")[..2], ["KHO_Nhập", "Tổng hợp"]);

@@ -29,7 +29,7 @@ export const vi = {
   setup: {
     title: 'Chuẩn bị AI cho lần dùng đầu tiên',
     intro: (size: string) =>
-      `AskSheet đang tải bộ não AI (${size}) về máy. Chỉ cần tải một lần, sau đó dùng được cả khi không có mạng. Dữ liệu Excel của bạn không bao giờ rời khỏi máy.`,
+      `AskSheet đang tải bộ não AI (${size}) về máy. Chỉ cần tải một lần, sau đó dùng được cả khi không có mạng. Với AI này, dữ liệu Excel của bạn không rời khỏi máy.`,
     downloading: 'Đang tải về máy…',
     reconnecting: 'Mất kết nối, đang thử lại…',
     verifying: 'Đang kiểm tra file vừa tải…',
@@ -170,6 +170,48 @@ export const vi = {
     onFile: (name: string) => `Trên file ${name}`,
   },
 
+  fileKind: {
+    label: 'Kiểu file Excel',
+    source: 'Công thức lấy dữ liệu từ đâu',
+    values: 'Chỉ số liệu',
+    formulas: 'Có công thức',
+    names: { copy: 'Chép Sheet dữ liệu sang', link: 'Liên kết tới file gốc' },
+    hints: {
+      values: 'File mới chỉ có các con số đã tính.',
+      copy: 'File mới có thêm bản sao Sheet dữ liệu, công thức tính từ bản sao đó nên gửi cho ai cũng mở được.',
+      link: 'Công thức lấy số từ file gốc. Sửa file gốc rồi bấm Update trong Excel là bảng cập nhật; đừng đổi tên hay chuyển file gốc.',
+    },
+    another: 'Xuất thêm file kiểu khác',
+    copiedInstead: 'Không liên kết được tới file gốc nên app đã chép Sheet dữ liệu sang file mới.',
+    valuesInstead: 'Phép tính này chưa viết được thành công thức Excel đúng hoàn toàn, nên file chỉ có số liệu.',
+  },
+
+  provider: {
+    local: 'Trên máy này',
+    remote: 'Qua API',
+    intro: 'Dùng model của nhà cung cấp khác qua API kiểu OpenAI (DeepSeek, FPT, OpenRouter, LM Studio…). Khi dùng, app tắt AI trên máy để nhẹ máy.',
+    baseUrl: 'Base URL',
+    baseUrlExample: 'https://api.example.com/v1',
+    apiKey: 'API key',
+    apiKeyOptional: 'Để trống nếu server chạy trên máy này',
+    apiKeySaved: 'Đã lưu. Gõ key mới nếu muốn đổi.',
+    load: 'Lấy danh sách model',
+    loading: 'Đang lấy…',
+    model: 'Model',
+    search: 'Tìm model…',
+    details: (context: string | null, price: string | null) => [context && `đọc ${context} token`, price].filter(Boolean).join(', '),
+    price: (read: string, write: string) => `$${read} đọc, $${write} viết cho 1 triệu token`,
+    privacy: (host: string) =>
+      `App sẽ gửi tới ${host}: câu hỏi, tên Sheet, tên cột, vài dòng mẫu, các giá trị trong cột phân loại và bảng kết quả. File Excel không được gửi đi. Nhà cung cấp tính tiền theo lượng chữ.`,
+    accept: 'Đồng ý và dùng model này',
+    using: (model: string, host: string) => `Đang dùng ${model} qua ${host}.`,
+    useLocal: 'Dùng lại AI trên máy',
+    forget: 'Xoá key đã lưu',
+    setup: 'Dùng model qua API, không cần tải',
+    usage: (read: string, cached: string | null, written: string) =>
+      `Đã dùng ${read} token đọc${cached ? ` (${cached} từ bộ nhớ đệm)` : ''}, ${written} token viết.`,
+  },
+
   notify: {
     doneTitle: 'Đã xử lý xong',
     doneBody: (file: string) => `Đã tạo file ${file}`,
@@ -219,6 +261,14 @@ export const viErrors: ErrorTexts = {
   too_many_rows: 'Kết quả vượt quá 1.048.575 dòng, nhiều hơn một Sheet Excel chứa được. Bạn thêm điều kiện lọc nhé.',
   out_of_memory: 'Dữ liệu quá lớn so với bộ nhớ của máy. Bạn thử lọc bớt dữ liệu trước nhé.',
   export_failed: 'Không ghi được file Excel kết quả.',
+  provider_url: 'Địa chỉ này chưa đúng. Base URL phải bắt đầu bằng https://, ví dụ https://api.example.com/v1.',
+  provider_key: 'API key chưa đúng hoặc không có quyền dùng. Bạn kiểm tra lại key trong Cài đặt nhé.',
+  provider_credit: 'Tài khoản ở nhà cung cấp đã hết tiền hoặc hết hạn mức.',
+  provider_limit: 'Nhà cung cấp đang giới hạn số lần gọi. Bạn đợi một lát rồi thử lại nhé.',
+  provider_model: 'Nhà cung cấp không có model này nữa. Bạn chọn model khác trong Cài đặt nhé.',
+  provider_offline: 'Không kết nối được tới nhà cung cấp. Bạn kiểm tra mạng và Base URL nhé.',
+  provider_list: 'Địa chỉ này không trả về danh sách model. Bạn kiểm tra lại Base URL nhé.',
+  provider_vault: 'Không lưu được API key vào kho mật khẩu của máy.',
   open_failed: 'Không mở được file.',
   cancelled: 'Đã dừng theo yêu cầu của bạn.',
   busy: 'AskSheet đang xử lý một yêu cầu khác, bạn đợi một chút nhé.',

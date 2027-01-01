@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useChat } from '../composables/useChat'
 import type { Turn } from '../composables/useChats'
 import { useToast } from '../composables/useToast'
 import { errorText, t } from '../i18n'
-import { api, toAppError } from '../lib/api'
+import { api, toAppError, type Usage } from '../lib/api'
 import { formatCount } from '../lib/format'
+import FileKindPicker from './FileKindPicker.vue'
 import Icon from './Icon.vue'
 import ProgressSteps from './ProgressSteps.vue'
 import ResultTable from './ResultTable.vue'
@@ -13,6 +15,11 @@ import TechnicalDetail from './TechnicalDetail.vue'
 defineProps<{ turn: Turn }>()
 const { show } = useToast()
 const { busy, exportFile } = useChat()
+/** Đã có file rồi thì chỉ hiện lựa chọn khi người dùng muốn xuất kiểu khác. */
+const choosing = ref(false)
+
+const usageText = ({ read, cached, written }: Usage) =>
+  t.provider.usage(formatCount(read), cached ? formatCount(cached) : null, formatCount(written))
 
 async function run(action: (path: string) => Promise<void>, path: string) {
   try {
@@ -105,14 +112,30 @@ async function run(action: (path: string) => Promise<void>, path: string) {
         </button>
       </div>
 
-      <button
-        v-else-if="turn.file && turn.result.tables.some((table) => table.rowCount > 0)"
-        class="flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken disabled:opacity-50"
-        :disabled="busy || turn.exporting"
-        @click="exportFile(turn)"
+      <p
+        v-if="turn.result.file?.kind && turn.wantedKind && turn.result.file.kind !== turn.wantedKind"
+        class="text-sm text-muted"
       >
-        <Icon name="sheet" class="text-brand" />{{ turn.exporting ? t.result.exporting : t.result.exportFile }}
-      </button>
+        {{ turn.result.file.kind === 'copy' ? t.fileKind.copiedInstead : t.fileKind.valuesInstead }}
+      </p>
+
+      <template v-if="turn.file && turn.result.tables.some((table) => table.rowCount > 0)">
+        <div v-if="!turn.result.file || choosing" class="flex flex-wrap items-start gap-2">
+          <button
+            class="flex items-center gap-1.5 rounded-lg border border-line px-3 py-1 text-sm leading-6 hover:bg-sunken disabled:opacity-50"
+            :disabled="busy || turn.exporting"
+            @click="exportFile(turn)"
+          >
+            <Icon name="sheet" class="text-brand" />{{ turn.exporting ? t.result.exporting : t.result.exportFile }}
+          </button>
+          <FileKindPicker class="min-w-0 flex-1" />
+        </div>
+        <button v-else class="text-sm text-muted underline hover:text-ink" @click="choosing = true">
+          {{ t.fileKind.another }}
+        </button>
+      </template>
+
+      <p v-if="turn.result.usage" class="text-xs text-muted">{{ usageText(turn.result.usage) }}</p>
 
       <TechnicalDetail
         :label="t.result.showSql"

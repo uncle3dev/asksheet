@@ -24,6 +24,9 @@ use crate::{
 
 const SAMPLE_ROWS: usize = 3;
 const SAMPLE_CHARS: usize = 60;
+/// Cột chữ có ít giá trị khác nhau thì liệt kê hết cho AI, để nó không tự nghĩ ra giá trị khi lọc.
+const MAX_VALUES: usize = 12;
+const MAX_VALUES_CHARS: usize = 220;
 const DATE_HINT: &str = "ngày lưu dạng chữ dd/mm/yyyy, khi so sánh dùng try_strptime({}, '%d/%m/%Y')";
 
 /// Ngày thật bị lẫn vài ô chữ (vd dòng "Tổng") nên cả cột thành chữ, ngày được ghi dạng 2026-12-31.
@@ -85,6 +88,8 @@ pub struct Column {
     pub alias: String,
     kind: ColumnType,
     hint: Option<&'static str>,
+    /// Mọi giá trị của cột phân loại ngắn; rỗng với các cột khác.
+    pub values: Vec<String>,
 }
 
 impl Column {
@@ -97,6 +102,11 @@ impl Column {
             ColumnType::Text if self.hint.is_none() => ColumnRole::Group,
             _ => ColumnRole::Other,
         }
+    }
+
+    /// Cột ngày thật, không phải chữ trông giống ngày.
+    pub fn is_date(&self) -> bool {
+        matches!(self.kind, ColumnType::Date | ColumnType::Timestamp)
     }
 
     /// Biểu thức SQL đọc cột này như một ngày.
@@ -200,6 +210,10 @@ impl Table {
             if let Some(hint) = column.hint {
                 out += &format!("; {}", hint.replace("{}", &column.alias));
             }
+            if with_samples && !column.values.is_empty() {
+                let values: Vec<_> = column.values.iter().map(|value| format!("'{}'", value.replace('\'', "''"))).collect();
+                out += &format!("; chỉ có các giá trị: {}", values.join(", "));
+            }
             out.push('\n');
         }
         if with_samples && !self.samples.is_empty() {
@@ -247,7 +261,7 @@ impl WorkbookDb {
         })
     }
 
-    /// Mô tả gửi cho AI: schema + 3 dòng mẫu, không gửi dữ liệu nào khác.
+    /// Mô tả gửi cho AI: schema, 3 dòng mẫu và các giá trị của cột phân loại ngắn.
     pub fn schema_prompt(&self, with_samples: bool) -> String {
         self.tables.iter().map(|table| table.describe(with_samples)).collect()
     }
@@ -269,6 +283,22 @@ impl WorkbookDb {
         self.used_tables(sql).into_iter().filter(|t| t.total_row_removed).map(|t| t.name.clone()).collect()
     }
 
+    /// Cây cú pháp của câu SELECT, theo định dạng JSON của DuckDB.
+    pub fn parse(&self, sql: &str) -> Result<serde_json::Value> {
+        ensure_single_select(&self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), sql)
+    }
+
+    /// Ngược lại với `parse`.
+    pub fn unparse(&self, statement: &serde_json::Value) -> Result<String> {
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        conn.query_row("SELECT json_deserialize_sql(?::JSON)", params![statement.to_string()], |row| row.get(0))
+            .map_err(|e| from_duckdb(&e.to_string()))
+    }
+
+    pub fn table(&self, alias: &str) -> Option<&Table> {
+        self.tables.iter().find(|table| table.alias == alias)
+    }
+
     pub fn query(&self, sql: &str) -> Result<QueryOutput> {
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let parsed = ensure_single_select(&conn, sql)?;
@@ -287,12 +317,20 @@ impl WorkbookDb {
         }
 
         let titles = original_titles(&self.tables_in(&parsed));
+        // Số dùng để chia nhóm là mã (đại lý 32005), không phải số lượng.
+        let node = &parsed["statements"][0]["node"];
+        let grouped = node["group_expressions"].as_array().is_some_and(|list| !list.is_empty());
+        let items = node["select_list"].as_array().filter(|items| grouped && items.len() == names.len());
+        let is_key = |i: usize| items.is_some_and(|items| items[i]["type"] == "COLUMN_REF");
         let columns = names
             .iter()
             .enumerate()
             .map(|(i, name)| {
                 let name = display_name(name, &titles, self.language);
-                let format = column_format(&name, rows.iter().map(|row| &row[i]));
+                let format = match column_format(&name, rows.iter().map(|row| &row[i])) {
+                    ColumnFormat::Integer if is_key(i) => ColumnFormat::Plain,
+                    format => format,
+                };
                 OutputColumn { name, format }
             })
             .collect();
@@ -327,9 +365,11 @@ fn load_sheet(
         .map(|(i, name)| {
             let cells = || sheet.rows.iter().map(move |row| &row[i]);
             let kind = infer(cells());
+            let hint = (kind == ColumnType::Text).then(|| text_hint(cells())).flatten();
             Column {
                 alias: alias(&name, &format!("cot_{}", i + 1), &mut taken, reserved),
-                hint: (kind == ColumnType::Text).then(|| text_hint(cells())).flatten(),
+                values: if kind == ColumnType::Text && hint.is_none() { few_values(cells()) } else { Vec::new() },
+                hint,
                 name,
                 kind,
             }
@@ -367,6 +407,25 @@ fn sample(cell: &Data) -> String {
         Some(text) => text.replace(['\n', '\r', '|'], " ").chars().take(SAMPLE_CHARS).collect(),
         None => "NULL".into(),
     }
+}
+
+/// Các giá trị của một cột phân loại, theo thứ tự xuất hiện. Rỗng khi có quá nhiều, hoặc hầu như không lặp lại.
+fn few_values<'a>(cells: impl Iterator<Item = &'a Data>) -> Vec<String> {
+    let (mut values, mut filled): (Vec<String>, usize) = (Vec::new(), 0);
+    for cell in cells.filter(|cell| !excel::is_blank(cell)) {
+        filled += 1;
+        // Hầu hết các ô lặp lại giá trị vừa gặp, nên so sánh trước khi tạo chuỗi mới.
+        if matches!(cell, Data::String(text) if values.iter().any(|value| value == text)) {
+            continue;
+        }
+        let Some(text) = excel::cell_text(cell).filter(|text| !values.contains(text)) else { continue };
+        if values.len() == MAX_VALUES || text.contains(['\n', '\r']) {
+            return Vec::new();
+        }
+        values.push(text);
+    }
+    let short = values.iter().map(|value| value.chars().count() + 4).sum::<usize>() <= MAX_VALUES_CHARS;
+    if short && filled >= values.len() * 2 { values } else { Vec::new() }
 }
 
 fn infer<'a>(cells: impl Iterator<Item = &'a Data>) -> ColumnType {
@@ -506,7 +565,7 @@ fn display_name(name: &str, titles: &HashMap<&str, &str>, language: Language) ->
     name.to_string()
 }
 
-fn column_format<'a>(name: &str, cells: impl Iterator<Item = &'a Cell>) -> ColumnFormat {
+pub fn column_format<'a>(name: &str, cells: impl Iterator<Item = &'a Cell>) -> ColumnFormat {
     let (mut fractional, mut inexact, mut largest, mut with_time) = (false, false, 0f64, false);
     let (mut numbers, mut dates) = (0, 0);
     for cell in cells {
@@ -648,6 +707,9 @@ mod tests {
         assert_eq!(english.columns[1].name, "Row count");
         assert_eq!(out.columns[2].format, ColumnFormat::Plain);
         assert_eq!(out.columns[3].format, ColumnFormat::Integer);
+        // Số đứng làm nhóm thì là mã: không thêm dấu phân cách, kể cả trong bảng đưa cho AI.
+        let codes = db.query("SELECT doanh_thu, count(*) FROM ban_hang WHERE doanh_thu >= 10000 GROUP BY 1").unwrap();
+        assert_eq!(codes.columns[0].format, ColumnFormat::Plain);
     }
 
     #[test]

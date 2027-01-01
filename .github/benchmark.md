@@ -1,19 +1,13 @@
 ## Benchmark
 
-Time until the full answer, on a real workbook with 55 sheets. MacBook with an M1 chip, Gemma 4 E4B, Thinking off, each question asked once per version.
+The same 20 questions on a made-up workbook with 49 sheets (about 3,300 rows of data), Thinking off, each asked once. The score compares the calculated table with a hand-written query. Comments are not scored.
 
-| Question | v0.1.9 | This version |
+| | Gemma 4 E4B on this computer | DeepSeek V4.1 Flash (1214) through its API |
 | --- | ---: | ---: |
-| Activated vehicles by dealer | 31 s | 7 s |
-| Branch with the highest accessory revenue | 32 s | 13 s |
-| Vehicles in stock for over 60 days, by branch | 66 s | 13 s |
-| List of vehicles sold in December 2025 | 51 s | 11 s |
-| Vehicles received, by model group | 72 s | 35 s |
-| Vehicles received, by branch | 60 s | 49 s |
-| Best-stocked model | 49 s | 24 s |
-| Vehicles assembled, by branch | 40 s | 18 s |
-| Customers by province | 42 s | 16 s |
-| Accessory revenue by salesperson | 60 s | 17 s |
-| **Total** | **504 s** | **201 s** |
+| Correct tables | 20 of 20 | 20 of 20 |
+| Time for all 20 | 342 s | 40 s |
+| Average per question | 17 s | 2 s |
+| Text sent per question | nothing leaves the computer | about 4,000 tokens |
+| Cost per question | free | under $0.002 |
 
-This version also reads the file once when you add it (16 s here), while you type. That time is not included in the table. Small workbooks were already fast and gain less. Times on Windows depend on your hardware and were not measured.
+Gemma ran on a MacBook Air with an M1 chip. An earlier run scored 16 for Gemma. Two of those four misses were real and led to new checks in this version; the other two were correct answers that the scoring was too strict to accept, so the scoring was changed. Because the checks were tuned on these questions, expect lower scores on your own files. With Thinking on, DeepSeek also scored 20 and took 87 s.

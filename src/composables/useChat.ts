@@ -3,6 +3,7 @@ import { errorText, t } from '../i18n'
 import { api, on, toAppError, type FileInfo } from '../lib/api'
 import { useAnswerMode } from './useAnswerMode'
 import { useChats, type Chat, type Turn } from './useChats'
+import { useFileKind } from './useFileKind'
 import { useNotify } from './useNotify'
 
 let listening = false
@@ -22,6 +23,7 @@ export function useChat() {
   const { chats, current, save } = useChats()
   const { notify } = useNotify()
   const { mode } = useAnswerMode()
+  const { kind } = useFileKind()
 
   const turns = computed(() => current.value.turns)
   const running = computed(() => isRunning(current.value))
@@ -50,8 +52,11 @@ export function useChat() {
     const turn = reactive<Turn>({ id: crypto.randomUUID(), question, file, status: 'running', step: 'reading' })
     chat.turns.push(turn)
     void save(chat)
+    const wanted = kind.value
     try {
-      const result = await api.runQuery(turn.id, file.path, turn.question, previousOf(chat, turn, file), mode.value)
+      const previous = previousOf(chat, turn, file)
+      const result = await api.runQuery(turn.id, file.path, turn.question, previous, mode.value, wanted)
+      turn.wantedKind = wanted
       turn.result = result
       turn.status = 'done'
       const found = result.tables.some((table) => table.rowCount > 0)
@@ -75,14 +80,16 @@ export function useChat() {
     await save(chat)
   }
 
-  /** Câu đã trả lời trong chat, giờ người dùng muốn có file Excel. */
+  /** Câu đã trả lời trong chat, giờ người dùng muốn có file Excel, hoặc muốn thêm file kiểu khác. */
   async function exportFile(turn: Turn) {
-    if (busy.value || turn.exporting || !turn.file || !turn.result || turn.result.file) return
+    if (busy.value || turn.exporting || !turn.file || !turn.result) return
     const chat = current.value
+    const wanted = kind.value
     turn.exporting = true
     try {
-      const file = await api.exportAnswer(turn.file.path, turn.question, turn.result)
+      const file = await api.exportAnswer(turn.file.path, turn.question, turn.result, wanted)
       turn.result.file = file
+      turn.wantedKind = wanted
       void notify('success', t.notify.doneTitle, t.notify.doneBody(file.name))
     } catch (error) {
       void notify('error', t.notify.errorTitle, errorText(toAppError(error)))

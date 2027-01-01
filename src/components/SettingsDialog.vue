@@ -4,6 +4,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { computed, ref, useTemplateRef } from 'vue'
 import { FONT, useAppearance, ZOOM } from '../composables/useAppearance'
 import { useChat } from '../composables/useChat'
+import { useProvider } from '../composables/useProvider'
 import { useSidecarStatus } from '../composables/useSidecarStatus'
 import { useThinking } from '../composables/useThinking'
 import { useToast } from '../composables/useToast'
@@ -14,6 +15,7 @@ import { formatGb } from '../lib/format'
 import EngineSpeed from './EngineSpeed.vue'
 import Icon from './Icon.vue'
 import LanguageSwitch from './LanguageSwitch.vue'
+import ProviderPanel from './ProviderPanel.vue'
 
 const { appearance, set } = useAppearance()
 const dialog = useTemplateRef('dialog')
@@ -44,6 +46,9 @@ const { busy } = useChat()
 const { restart } = useSidecarStatus()
 const { show } = useToast()
 const { state: updateState, visible: updateVisible, check: checkUpdate } = useUpdate()
+const { remote } = useProvider()
+/** Đang xem phần AI trên máy hay model qua API; chỉ chuyển thật khi bấm nút trong phần đó. */
+const place = ref<'local' | 'remote'>('local')
 const version = ref('')
 /** Mỗi lần mở hộp thoại thì đọc lại tình trạng AI. */
 const opened = ref(0)
@@ -77,6 +82,7 @@ async function chooseModel() {
 async function open() {
   dialog.value?.showModal()
   opened.value++
+  place.value = remote.value ? 'remote' : 'local'
   version.value = await getVersion()
   await refreshModel()
 }
@@ -133,7 +139,7 @@ defineExpose({ open })
     <button class="mt-6 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken" @click="reset">
       {{ t.settings.reset }}
     </button>
-    <section v-if="model" class="mt-6 border-t border-line pt-5">
+    <section class="mt-6 border-t border-line pt-5">
       <h3 class="font-medium">{{ t.settings.model }}</h3>
       <label class="mt-3 flex cursor-pointer items-center justify-between gap-4">
         <span class="min-w-0">
@@ -142,31 +148,46 @@ defineExpose({ open })
         </span>
         <input v-model="thinking" type="checkbox" role="switch" class="size-5 shrink-0 accent-brand" />
       </label>
-      <dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
-        <template v-for="row in modelRows" :key="row.label">
-          <dt class="text-muted">{{ row.label }}</dt>
-          <dd class="min-w-0 break-words select-text">{{ row.value }}</dd>
-        </template>
-      </dl>
-      <EngineSpeed :key="opened" />
-      <p class="mt-5 text-sm text-muted">{{ t.settings.modelHint }}</p>
-      <div class="mt-3 flex flex-wrap gap-2 text-sm">
-        <button
-          class="rounded-lg border border-line px-3 py-1.5 hover:bg-sunken disabled:opacity-40"
-          :disabled="busy"
-          @click="chooseModel"
+      <fieldset class="mt-4 flex w-fit flex-wrap rounded-lg border border-line p-0.5 text-sm">
+        <legend class="sr-only">{{ t.settings.model }}</legend>
+        <label
+          v-for="option in ['local', 'remote'] as const"
+          :key="option"
+          class="cursor-pointer rounded-md px-2.5 py-0.5 has-focus-visible:outline-2 has-focus-visible:outline-brand"
+          :class="place === option ? 'bg-brand-soft font-medium' : 'text-muted hover:text-ink'"
         >
-          {{ t.settings.modelChange }}
-        </button>
-        <button
-          v-if="model.chosen"
-          class="rounded-lg border border-line px-3 py-1.5 hover:bg-sunken disabled:opacity-40"
-          :disabled="busy"
-          @click="switchModel(api.useDefaultModel)"
-        >
-          {{ t.settings.modelDefault }}
-        </button>
-      </div>
+          <input v-model="place" type="radio" name="model-place" :value="option" class="sr-only" />
+          {{ t.provider[option] }}
+        </label>
+      </fieldset>
+      <ProviderPanel v-if="place === 'remote'" :key="opened" class="mt-4" />
+      <template v-else-if="model">
+        <dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+          <template v-for="row in modelRows" :key="row.label">
+            <dt class="text-muted">{{ row.label }}</dt>
+            <dd class="min-w-0 break-words select-text">{{ row.value }}</dd>
+          </template>
+        </dl>
+        <EngineSpeed v-if="!remote" :key="opened" />
+        <p class="mt-5 text-sm text-muted">{{ t.settings.modelHint }}</p>
+        <div class="mt-3 flex flex-wrap gap-2 text-sm">
+          <button
+            class="rounded-lg border border-line px-3 py-1.5 hover:bg-sunken disabled:opacity-40"
+            :disabled="busy"
+            @click="chooseModel"
+          >
+            {{ t.settings.modelChange }}
+          </button>
+          <button
+            v-if="model.chosen"
+            class="rounded-lg border border-line px-3 py-1.5 hover:bg-sunken disabled:opacity-40"
+            :disabled="busy"
+            @click="switchModel(api.useDefaultModel)"
+          >
+            {{ t.settings.modelDefault }}
+          </button>
+        </div>
+      </template>
     </section>
     <section class="mt-6 flex items-center justify-between gap-4 border-t border-line pt-5">
       <p class="select-text">{{ t.update.current(version) }}</p>

@@ -33,8 +33,12 @@ duckdb = { version = "=1.20001.0", features = ["bundled", "json"] }
 calamine = { version = "0.41", features = ["chrono"] }
 csv = "1"
 encoding_rs = "0.8"
+# Thêm phần liên kết tới file gốc mà rust_xlsxwriter không hỗ trợ.
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
 rust_xlsxwriter = { version = "0.107", features = ["chrono"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Giữ khoá API trong kho mật khẩu của hệ điều hành.
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
 sha2 = "0.11"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 unicode-normalization = "0.1"

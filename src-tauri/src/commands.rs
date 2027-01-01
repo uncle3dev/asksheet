@@ -17,19 +17,23 @@ use crate::{
     diagnostics::{self, Device},
     engine::{Engine, Status},
     error::{AppError, Result},
+    export::{Exported, FileKind},
     history::{self, History},
-    llm::{Previous, Speed},
+    llm::{Previous, Speed, Usage},
     model::{self, ModelStore},
     pipeline::{self, blocking, Request, Step},
+    provider::{self, Catalog, Provider, ProviderStore},
     text::Language,
 };
 
 const PREVIEW_ROWS: usize = 50;
+const REPORT_PREVIEW_ROWS: usize = 500;
 /// File gốc + file kết quả mới nhất, dư một chỗ.
 const CACHED_WORKBOOKS: usize = 3;
 
 pub struct AppState {
     pub engine: Arc<Engine>,
+    pub providers: ProviderStore,
     pub models: ModelStore,
     pub history: History,
     pub output_dir: PathBuf,
@@ -58,6 +62,9 @@ pub struct FileInfo {
     path: PathBuf,
     name: String,
     sheets: Vec<SheetInfo>,
+    /// Chỉ có ở file app tạo ra: kiểu file thật sự làm được, có thể khác kiểu người dùng chọn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<FileKind>,
 }
 
 #[derive(Serialize)]
@@ -81,6 +88,8 @@ pub struct QueryResult {
     /// Sheet đã lấy số liệu; để trống khi file chỉ có một Sheet.
     source_sheets: Vec<String>,
     file: Option<FileInfo>,
+    /// Số token đã dùng, khi hỏi model của bên thứ ba.
+    usage: Option<Usage>,
 }
 
 /// Phần xem trước của một bảng; dữ liệu đầy đủ nằm trong file Excel.
@@ -91,6 +100,10 @@ struct TablePreview {
     columns: Vec<OutputColumn>,
     rows: Vec<Vec<Cell>>,
     row_count: usize,
+    /// Bậc của từng dòng trong bảng báo cáo: 0 là tổng cộng. Trống khi là bảng thường.
+    levels: Vec<usize>,
+    /// Số bậc nhóm; dòng có bậc nhỏ hơn là dòng tổng.
+    depth: usize,
 }
 
 #[derive(Serialize)]
@@ -159,6 +172,10 @@ impl AppState {
     fn warm_up(&self, workbook: &Arc<WorkbookDb>) {
         let token = CancellationToken::new();
         self.stop_warming(None);
+        // Model của bên thứ ba tính tiền theo lượng đọc, và đọc nhanh sẵn rồi.
+        if self.providers.active().is_some() {
+            return;
+        }
         *lock(&self.warming) = Some((workbook.path.clone(), token.clone()));
         let (engine, workbook, thinking) = (self.engine.clone(), workbook.clone(), *lock(&self.thinking));
         tauri::async_runtime::spawn(token.run_until_cancelled_owned(async move {
@@ -193,13 +210,14 @@ impl AppState {
                     row_count: table.row_count,
                 })
                 .collect(),
+            kind: None,
         }
     }
 
     /// File app vừa tạo: chỉ để mở hoặc xem trong thư mục, nên không cần đọc lại.
-    fn created(&self, path: PathBuf) -> FileInfo {
+    fn created(&self, Exported { path, kind }: Exported) -> FileInfo {
         lock(&self.known_files).insert(path.clone());
-        FileInfo { name: file_name(&path), path, sheets: Vec::new() }
+        FileInfo { name: file_name(&path), path, sheets: Vec::new(), kind: Some(kind) }
     }
 
     fn known(&self, path: PathBuf) -> Result<PathBuf> {
@@ -247,6 +265,14 @@ pub fn model_status(state: State<'_, AppState>) -> ModelStatus {
 
 #[tauri::command]
 pub async fn start_engine(state: State<'_, AppState>) -> Result<()> {
+    if state.providers.active().is_some() {
+        let engine = state.engine.clone();
+        return blocking(move || {
+            engine.unload();
+            Ok(())
+        })
+        .await;
+    }
     let path = state.models.locate().ok_or_else(|| AppError::new("model_missing"))?;
     let engine = state.engine.clone();
     blocking(move || {
@@ -309,6 +335,42 @@ pub fn use_default_model(state: State<'_, AppState>) -> Result<()> {
     state.models.use_default()
 }
 
+#[tauri::command]
+pub fn provider_status(state: State<'_, AppState>) -> Option<Provider> {
+    state.providers.saved()
+}
+
+/// `api_key` trống thì dùng khoá đã lưu cho đúng địa chỉ đó.
+#[tauri::command]
+pub async fn provider_models(state: State<'_, AppState>, base_url: String, api_key: Option<String>) -> Result<Catalog> {
+    let base_url = provider::clean_url(&base_url)?;
+    let key = state.providers.key_for(&base_url, api_key)?;
+    provider::list(&base_url, &key).await
+}
+
+/// Chuyển sang model của bên thứ ba và tắt AI trên máy.
+#[tauri::command]
+pub async fn use_provider(state: State<'_, AppState>, provider: Provider, api_key: Option<String>) -> Result<()> {
+    let _slot = Slot::take(&state.task)?;
+    let base_url = provider::clean_url(&provider.base_url)?;
+    let key = state.providers.key_for(&base_url, api_key)?;
+    state.providers.choose(Provider { base_url, active: true, ..provider }, key)?;
+    state.stop_warming(None);
+    let engine = state.engine.clone();
+    blocking(move || {
+        engine.unload();
+        Ok(())
+    })
+    .await
+}
+
+/// Quay về AI trên máy; giao diện gọi tiếp `start_engine` để nạp lại. `forget`: xoá cả địa chỉ và khoá.
+#[tauri::command]
+pub fn use_local_model(state: State<'_, AppState>, forget: bool) -> Result<()> {
+    let _slot = Slot::take(&state.task)?;
+    if forget { state.providers.forget() } else { state.providers.pause() }
+}
+
 /// Chỉ đọc từ đường dẫn gốc, không sao chép file vào thư mục app.
 #[tauri::command]
 pub async fn inspect_file(state: State<'_, AppState>, path: PathBuf) -> Result<FileInfo> {
@@ -318,6 +380,7 @@ pub async fn inspect_file(state: State<'_, AppState>, path: PathBuf) -> Result<F
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_query(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -326,6 +389,7 @@ pub async fn run_query(
     question: String,
     previous: Vec<Previous>,
     mode: Mode,
+    file_kind: FileKind,
 ) -> Result<QueryResult> {
     let slot = Slot::take(&state.task)?;
     let progress = |step| {
@@ -334,19 +398,22 @@ pub async fn run_query(
     progress(Step::Reading);
     state.stop_warming(Some(&path));
     let workbook = state.workbook(path).await?;
-    let mut endpoint = tokio::select! {
-        () = slot.token.cancelled() => return Err(AppError::new("cancelled")),
-        endpoint = state.engine.endpoint() => endpoint?,
+    let mut endpoint = match state.providers.endpoint()? {
+        Some(remote) => remote,
+        None => tokio::select! {
+            () = slot.token.cancelled() => return Err(AppError::new("cancelled")),
+            endpoint = state.engine.endpoint() => endpoint?,
+        },
     };
     endpoint.thinking = *lock(&state.thinking);
-    let request = Request { question: &question, previous: &previous, mode };
+    let request = Request { question: &question, previous: &previous, mode, file_kind };
     let answer = pipeline::run(workbook.clone(), request, &endpoint, &state.output_dir, &slot.token, progress).await;
     if answer.as_ref().is_err_and(|error| error.code == "llm_failed") {
         state.engine.recover().await;
     }
     let answer = answer?;
 
-    let file = answer.file.map(|path| state.created(path));
+    let file = answer.file.map(|file| state.created(file));
     let source_sheets = match workbook.tables.len() {
         0 | 1 => Vec::new(),
         _ => workbook.used_tables(&answer.sql).iter().map(|table| table.name.clone()).collect(),
@@ -354,8 +421,12 @@ pub async fn run_query(
     let tables = answer.tables.into_iter().map(|table| {
         let row_count = table.output.rows.len();
         let mut rows = table.output.rows;
-        rows.truncate(PREVIEW_ROWS);
-        TablePreview { title: table.title, columns: table.output.columns, rows, row_count }
+        // Bảng báo cáo bị cắt ngang thì mất dòng tổng, nên cho xem dài hơn.
+        rows.truncate(if table.grid.is_some() { REPORT_PREVIEW_ROWS } else { PREVIEW_ROWS });
+        let mut levels = table.grid.as_ref().map(|grid| grid.levels()).unwrap_or_default();
+        levels.truncate(rows.len());
+        let depth = table.grid.map_or(0, |grid| grid.depth);
+        TablePreview { title: table.title, columns: table.output.columns, rows, row_count, levels, depth }
     });
     Ok(QueryResult {
         trimmed_sheets: workbook.trimmed_sheets(&answer.sql),
@@ -366,6 +437,7 @@ pub async fn run_query(
         comments: answer.comments,
         tables: tables.collect(),
         file,
+        usage: endpoint.usage(),
     })
 }
 
@@ -378,10 +450,11 @@ pub async fn export_answer(
     sql: String,
     comments: Vec<String>,
     analyzed: bool,
+    file_kind: FileKind,
 ) -> Result<FileInfo> {
     let _slot = Slot::take(&state.task)?;
     let workbook = state.workbook(path).await?;
-    let file = pipeline::export_answer(workbook, question, sql, comments, analyzed, &state.output_dir).await?;
+    let file = pipeline::export_answer(workbook, question, sql, comments, analyzed, file_kind, &state.output_dir).await?;
     Ok(state.created(file))
 }
 

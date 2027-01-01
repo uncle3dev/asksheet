@@ -7,6 +7,9 @@ mod diagnostics;
 mod engine;
 mod error;
 mod excel;
+mod export;
+mod external;
+mod formula;
 mod guard;
 mod history;
 mod llm;
@@ -15,7 +18,10 @@ mod menu;
 mod model;
 mod names;
 mod pipeline;
+mod provider;
+mod report;
 mod sheets;
+mod spec;
 mod text;
 mod update;
 
@@ -25,6 +31,7 @@ use commands::AppState;
 use engine::Engine;
 use history::History;
 use model::ModelStore;
+use provider::ProviderStore;
 
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -46,12 +53,17 @@ pub fn run() {
             let app_data = app.path().app_local_data_dir()?;
             let engine = Engine::new(app.handle().clone(), &app_data);
             let models = ModelStore::new(&app_data);
-            if let Some(model) = models.locate() {
+            let providers = ProviderStore::new(&app_data);
+            let remote = providers.active().is_some();
+            if let Some(model) = models.locate().filter(|_| !remote) {
                 let engine = engine.clone();
                 std::thread::spawn(move || engine.start(&model));
+            } else if remote {
+                engine.unload();
             }
             app.manage(AppState {
                 engine,
+                providers,
                 models,
                 history: History::new(&app_data),
                 output_dir: app.path().document_dir()?.join("AskSheet"),
@@ -77,6 +89,10 @@ pub fn run() {
             commands::cancel_download,
             commands::choose_model,
             commands::use_default_model,
+            commands::provider_status,
+            commands::provider_models,
+            commands::use_provider,
+            commands::use_local_model,
             commands::inspect_file,
             commands::run_query,
             commands::cancel_query,

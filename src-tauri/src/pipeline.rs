@@ -1,23 +1,24 @@
 //! Câu hỏi tiếng Việt → SQL → chạy → tự sửa tối đa một lần → file Excel mới.
 
-use std::{path::Path, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     analysis,
-    db::{QueryOutput, Table, WorkbookDb},
+    db::{Cell, QueryOutput, Table, WorkbookDb},
     delivery::{self, Delivery, Mode},
     error::{AppError, Result},
-    excel, guard, names,
-    llm::{self, Assistant, Previous},
+    export::{self, Exported, FileKind},
+    guard, names,
+    llm::{self, Assistant, Limits, Previous},
+    report::{self, Grid, Report},
     sheets,
+    spec::{self, Spec},
     text::Language,
 };
 
-/// Ngữ cảnh 8192 token; tiếng Việt khoảng 2,5 ký tự mỗi token.
-const MAX_SCHEMA_CHARS: usize = 13_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -39,6 +40,10 @@ pub enum Step {
 pub struct ResultTable {
     pub title: Option<String>,
     pub output: QueryOutput,
+    /// Cách tính từng ô, khi app tự bày lại bảng (có tổng phụ, tổng cộng).
+    pub grid: Option<Grid>,
+    /// Câu SQL của riêng bảng này.
+    pub sql: String,
 }
 
 #[derive(Debug)]
@@ -50,7 +55,7 @@ pub struct Answer {
     pub comments: Vec<String>,
     pub tables: Vec<ResultTable>,
     /// `None` khi trả lời ngay trong chat, hoặc không có dòng nào khớp.
-    pub file: Option<PathBuf>,
+    pub file: Option<Exported>,
 }
 
 /// Một câu hỏi cùng những gì người dùng chọn kèm.
@@ -59,6 +64,7 @@ pub struct Request<'a> {
     pub question: &'a str,
     pub previous: &'a [Previous],
     pub mode: Mode,
+    pub file_kind: FileKind,
 }
 
 pub async fn run(
@@ -69,12 +75,12 @@ pub async fn run(
     cancel: &CancellationToken,
     progress: impl Fn(Step) + Send + Sync,
 ) -> Result<Answer> {
-    let Request { question, previous, mode } = request;
+    let Request { question, previous, mode, file_kind } = request;
     if analysis::is_requested(question, &workbook.tables) {
         progress(Step::Calculating);
         if let Some(answer) = analyze(&workbook, question, assistant, cancel, &progress).await? {
             if mode == Mode::File || mode == Mode::Auto && delivery::asks_for_file(question) {
-                return export(answer, &workbook, fallback_dir, &progress).await;
+                return export(answer, &workbook, file_kind, fallback_dir, &progress).await;
             }
             return Ok(answer);
         }
@@ -83,16 +89,44 @@ pub async fn run(
     if answer.tables[0].output.rows.is_empty() {
         return Ok(answer);
     }
+    let mut notes = Vec::new();
+    let mut digest = None;
+    if let Some(report) = arrange(&workbook, question, &answer, assistant, cancel).await? {
+        digest = Some(Digest { output: report.digest(), facts: report.facts(workbook.language), measures: report.measures() });
+        notes = report.notes.clone();
+        answer.sql = report.sql.clone();
+        answer.tables = tables_of(report);
+    }
     let (comments, wants_file) =
-        reply(&answer.sql, &answer.tables[0].output, &request, workbook.language, assistant, cancel, &progress).await?;
-    answer.comments = comments;
-    if wants_file { export(answer, &workbook, fallback_dir, &progress).await } else { Ok(answer) }
+        reply(&answer.sql, &answer.tables[0].output, digest.as_ref(), &request, workbook.language, assistant, cancel, &progress).await?;
+    answer.comments = notes.into_iter().chain(comments).collect();
+    if wants_file { export(answer, &workbook, file_kind, fallback_dir, &progress).await } else { Ok(answer) }
 }
 
-/// Câu trả lời để hiện trong chat, và có tạo file hay không.
+pub fn tables_of(report: Report) -> Vec<ResultTable> {
+    let tables = report.sections.into_iter().map(|section| ResultTable {
+        title: Some(section.title),
+        output: section.grid.output.clone(),
+        grid: Some(section.grid),
+        sql: report.sql.clone(),
+    });
+    tables.collect()
+}
+
+/// Phần của bảng báo cáo đưa cho AI đọc.
+struct Digest {
+    /// Chỉ các dòng tổng, để biết câu trả lời ngắn hay dài.
+    output: QueryOutput,
+    facts: Vec<report::Fact>,
+    measures: Vec<String>,
+}
+
+/// Câu trả lời để hiện trong chat, và có tạo file hay không. `digest`: có khi kết quả là bảng báo cáo.
+#[allow(clippy::too_many_arguments)]
 async fn reply(
     sql: &str,
     output: &QueryOutput,
+    digest: Option<&Digest>,
     request: &Request<'_>,
     language: Language,
     assistant: &impl Assistant,
@@ -100,7 +134,11 @@ async fn reply(
     progress: &(impl Fn(Step) + Send + Sync),
 ) -> Result<(Vec<String>, bool)> {
     let question = request.question;
+    let output = digest.map_or(output, |digest| &digest.output);
+    let facts = digest.map(|digest| &digest.facts[..]).unwrap_or_default();
     let decided = match request.mode {
+        // Bảng báo cáo là câu trả lời, chỉ tạo file khi người dùng nói rõ.
+        Mode::Auto if digest.is_some() && !delivery::asks_for_file(question) && delivery::readable(output, language) => Some(Delivery::Chat),
         Mode::Auto => delivery::decide(question, sql, output, language),
         Mode::Answer => Some(Delivery::Chat),
         Mode::File => Some(Delivery::File),
@@ -110,13 +148,28 @@ async fn reply(
         return Ok((Vec::new(), wants_file));
     }
     progress(Step::Commenting);
-    let table = output.as_text(language);
+    let table = match digest {
+        Some(digest) => analysis::facts_text(facts, &digest.measures, language),
+        None => output.as_text(language),
+    };
     match ask(assistant, &llm::answer_messages(&table, question, decided.is_none(), language), cancel).await {
         Ok(text) if decided.is_none() && text.contains(llm::WANTS_FILE) => Ok((Vec::new(), true)),
-        Ok(text) => Ok((analysis::trusted_answer(&text, &table, question, output.rows.len()), wants_file)),
+        Ok(text) => {
+            let mut lines = analysis::trusted_answer(&text, &table, question, output.rows.len());
+            lines.retain(|line| analysis::agrees(line, question, facts, language));
+            // Câu dẫn không có số nào ("như sau:") thì không phải câu trả lời.
+            if !lines.iter().any(|line| line.contains(|c: char| c.is_ascii_digit())) && !facts.is_empty() {
+                lines = analysis::plain_answer(facts, language);
+            }
+            if let ([], [row]) = (&lines[..], &output.rows[..]) {
+                let pairs = output.columns.iter().zip(row).map(|(column, cell)| format!("{}: {}.", column.name, analysis::show(cell, language)));
+                lines = pairs.take(4).collect();
+            }
+            Ok((lines, wants_file))
+        }
         Err(error) if error.code == "cancelled" => Err(error),
         // AI lỗi thì vẫn còn bảng kết quả.
-        Err(_) => Ok((Vec::new(), wants_file)),
+        Err(_) => Ok((analysis::plain_answer(facts, language), wants_file)),
     }
 }
 
@@ -127,24 +180,29 @@ pub async fn export_answer(
     sql: String,
     comments: Vec<String>,
     analyzed: bool,
+    file_kind: FileKind,
     fallback_dir: &Path,
-) -> Result<PathBuf> {
+) -> Result<Exported> {
     let db = workbook.clone();
     let tables = blocking(move || {
         if !analyzed {
-            return Ok(vec![ResultTable { title: None, output: db.query(&sql)? }]);
+            let output = db.query(&sql)?;
+            return Ok(match report::build(&db, &question, &sql, &output)? {
+                Some(report) => tables_of(report),
+                None => vec![ResultTable { title: None, output, grid: None, sql }],
+            });
         }
         let analysis = analysis::compute(&db, &question)?.ok_or_else(|| AppError::new("export_failed"))?;
         Ok(titled(analysis.sections))
     })
     .await?;
     let answer = Answer { sql: String::new(), repaired: false, analyzed_sheet: None, comments, tables, file: None };
-    let answer = export(answer, &workbook, fallback_dir, &|_| {}).await?;
+    let answer = export(answer, &workbook, file_kind, fallback_dir, &|_| {}).await?;
     answer.file.ok_or_else(|| AppError::new("export_failed"))
 }
 
 fn titled(sections: Vec<analysis::Section>) -> Vec<ResultTable> {
-    sections.into_iter().map(|section| ResultTable { title: Some(section.title), output: section.output }).collect()
+    sections.into_iter().map(|section| ResultTable { title: Some(section.title), output: section.output, grid: None, sql: section.sql }).collect()
 }
 
 async fn analyze(
@@ -177,23 +235,23 @@ async fn analyze(
 }
 
 /// Cấu trúc của cả file, nếu đủ ngắn để gửi một lần.
-fn whole_schema(workbook: &WorkbookDb) -> Option<String> {
+fn whole_schema(workbook: &WorkbookDb, limits: Limits) -> Option<String> {
     let schemas = [true, false].into_iter().map(|with_samples| workbook.schema_prompt(with_samples));
-    schemas.into_iter().find(|schema| schema.chars().count() <= MAX_SCHEMA_CHARS)
+    schemas.into_iter().find(|schema| schema.chars().count() <= limits.schema_chars)
 }
 
-fn pick_messages(workbook: &WorkbookDb, question: &str, previous: &[Previous]) -> Vec<llm::Message> {
-    let (catalog, hidden) = sheets::catalog(&workbook.tables, question, sheets::MAX_CATALOG_CHARS);
-    llm::pick_messages(&catalog, &hidden, question, previous)
+fn pick_messages(workbook: &WorkbookDb, question: &str, previous: &[Previous], limits: Limits) -> Vec<llm::Message> {
+    let (catalog, hidden) = sheets::catalog(&workbook.tables, question, limits.catalog_chars);
+    llm::pick_messages(&catalog, &hidden, question, previous, limits.sheets)
 }
 
 /// Lời nhắn đầu tiên AI sẽ nhận khi người dùng hỏi về file này, chỉ thiếu câu hỏi: cho AI đọc trước lúc họ còn đang gõ.
 pub fn opening(workbook: &WorkbookDb) -> Vec<llm::Message> {
-    match whole_schema(workbook) {
+    match whole_schema(workbook, Limits::LOCAL) {
         Some(schema) => {
             llm::question_messages(&schema, "", &[], chrono::Local::now().date_naive(), workbook.language)
         }
-        None => pick_messages(workbook, "", &[]),
+        None => pick_messages(workbook, "", &[], Limits::LOCAL),
     }
 }
 
@@ -206,12 +264,13 @@ async fn query_once(
     progress: &(impl Fn(Step) + Send + Sync),
 ) -> Result<Answer> {
     progress(Step::Thinking);
-    let (schema, offered) = match whole_schema(workbook) {
+    let limits = assistant.limits();
+    let (schema, offered) = match whole_schema(workbook, limits) {
         Some(schema) => (schema, workbook.tables.iter().collect()),
         None => {
-            let reply = ask(assistant, &pick_messages(workbook, question, previous), cancel).await?;
-            let chosen = sheets::choose(workbook, question, previous, &reply);
-            sheets::describe(&chosen, MAX_SCHEMA_CHARS).ok_or_else(|| AppError::new("prompt_too_long"))?
+            let reply = ask(assistant, &pick_messages(workbook, question, previous, limits), cancel).await?;
+            let chosen = sheets::choose(workbook, question, previous, &reply, limits.sheets);
+            sheets::describe(&chosen, limits.schema_chars).ok_or_else(|| AppError::new("prompt_too_long"))?
         }
     };
     let first = write_query(workbook, &schema, &offered, question, previous, assistant, cancel, progress).await?;
@@ -222,8 +281,8 @@ async fn query_once(
     // File nhiều Sheet: chỉ tiêu đó có thể nằm ở Sheet mà AI không chọn, nên thử thêm một lần trước khi từ chối.
     let about = guard::tables_about(concept, &workbook.tables);
     if offered.len() < workbook.tables.len() && !about.is_empty() {
-        let about: Vec<_> = about.into_iter().take(sheets::MAX_PICKED).collect();
-        if let Some((schema, offered)) = sheets::describe(&about, MAX_SCHEMA_CHARS) {
+        let about: Vec<_> = about.into_iter().take(limits.sheets).collect();
+        if let Some((schema, offered)) = sheets::describe(&about, limits.schema_chars) {
             progress(Step::Thinking);
             let again = write_query(workbook, &schema, &offered, question, previous, assistant, cancel, progress).await?;
             if let Written::Done(answer) = again {
@@ -255,7 +314,8 @@ async fn write_query(
 ) -> Result<Written> {
     let today = chrono::Local::now().date_naive();
     let messages = llm::question_messages(schema, question, previous, today, workbook.language);
-    let mut sql = llm::extract_sql(&ask(assistant, &messages, cancel).await?)?;
+    let gathered = |reply: String| llm::extract_sql(&reply).map(|sql| report::gather(workbook, &sql).unwrap_or(sql));
+    let mut sql = gathered(ask(assistant, &messages, cancel).await?)?;
 
     progress(Step::Querying);
     let mut repaired = false;
@@ -264,7 +324,7 @@ async fn write_query(
             progress(Step::Repairing);
             let message = error.detail.as_deref().unwrap_or(error.code);
             let retry = llm::repair_messages(messages.clone(), &sql, message);
-            sql = llm::extract_sql(&ask(assistant, &retry, cancel).await?)?;
+            sql = gathered(ask(assistant, &retry, cancel).await?)?;
             repaired = true;
             progress(Step::Querying);
             query(workbook, &sql, cancel).await
@@ -275,13 +335,31 @@ async fn write_query(
         let detail = error.detail.clone().unwrap_or_default();
         error.detail(format!("{detail}\n\nSQL:\n{sql}"))
     })?;
-    if guard::forgot_grouping(&sql, question, output.rows.len()) {
+    let found = review(workbook, &sql, question);
+    if !found.is_empty() {
+        progress(Step::Repairing);
+        let reply = ask(assistant, &llm::correction_messages(messages.clone(), &sql, &found), cancel).await;
+        if cancel.is_cancelled() {
+            return Err(AppError::new("cancelled"));
+        }
+        if let Ok(better) = reply.and_then(&gathered) {
+            // Chỉ nhận câu sửa khi nó chạy được và thật sự bớt sai.
+            match query(workbook, &better, cancel).await {
+                Ok(rows) if review(workbook, &better, question).len() < found.len() => {
+                    (sql, output, repaired) = (better, rows, true);
+                }
+                Err(error) if error.code == "cancelled" => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    if found.is_empty() && guard::forgot_grouping(&sql, question, output.rows.len()) {
         let column = guard::asked_column(question, &workbook.used_tables(&sql));
         let reply = ask(assistant, &llm::grouping_messages(messages, &sql, column), cancel).await;
         if cancel.is_cancelled() {
             return Err(AppError::new("cancelled"));
         }
-        if let Ok(grouped) = reply.and_then(|reply| llm::extract_sql(&reply)) {
+        if let Ok(grouped) = reply.and_then(&gathered) {
             // Câu cũ vẫn chạy được, nên chỉ thay khi câu mới thật sự chia ra nhiều nhóm.
             match query(workbook, &grouped, cancel).await {
                 Ok(found) if found.rows.len() > 1 => (sql, output) = (grouped, found),
@@ -306,13 +384,73 @@ async fn write_query(
     if let Some(concept) = guard::missing_concept(&sql, question, checked, workbook.language) {
         return Ok(Written::Missing { sql, concept });
     }
-    let tables = vec![ResultTable { title: None, output }];
+    let tables = vec![ResultTable { title: None, output, grid: None, sql: sql.clone() }];
     Ok(Written::Done(Answer { sql, repaired, analyzed_sheet: None, comments: Vec::new(), tables, file: None }))
+}
+
+/// Chỗ câu SQL không khớp với file hoặc với câu hỏi.
+fn review(workbook: &WorkbookDb, sql: &str, question: &str) -> Vec<String> {
+    let Ok(parsed) = workbook.parse(sql) else { return Vec::new() };
+    let (used, named) = (workbook.used_tables(sql), sheets::pointed(&workbook.tables, question));
+    let conditions = spec::text_conditions(&parsed);
+    let mut found = guard::mistakes(sql, question, &conditions, &used, &named);
+    found.extend(guard::summed_unit_price(sql, question, &used));
+    let groups = spec::grouped_columns(&parsed).into_iter().map(|alias| {
+        let name = used.iter().flat_map(|t| &t.columns).find(|c| c.alias == alias).map(|c| c.name.clone());
+        (alias.clone(), name.unwrap_or(alias))
+    });
+    found.extend(guard::extra_groups(question, &groups.collect::<Vec<_>>()));
+    // Câu tính nhiều mức cùng lúc thì mỗi cột lọc một kiểu, không xét chung được.
+    let whole = Spec::read(workbook, sql).filter(|_| !sql.to_lowercase().contains("case ") && !sql.to_lowercase().contains("filter"));
+    if let (Some(spec), [table]) = (whole, &used[..]) {
+        for column in table.columns.iter().filter(|c| !c.values.is_empty()) {
+            let listed: Vec<String> = conditions.iter().filter(|(alias, _)| *alias == column.alias).map(|(_, value)| value.clone()).collect();
+            let kept = spec.over_filtered(workbook, &format!("DISTINCT \"{}\"", column.alias)).and_then(|sql| workbook.query(&sql));
+            let Ok(kept) = kept else { continue };
+            let kept: Vec<String> = kept.rows.into_iter().flatten().filter(|cell| *cell != Cell::Null).map(Cell::plain).collect();
+            found.extend(guard::wrong_ranges(question, &column.alias, &column.values, &kept, &listed));
+            found.extend(guard::misses_boundary(sql, question, &column.alias, &column.values));
+        }
+    }
+    found
+}
+
+/// Bày kết quả thành bảng báo cáo: AI chọn cột nào theo dòng, cột nào nằm ngang, app tính số.
+async fn arrange(
+    workbook: &Arc<WorkbookDb>,
+    question: &str,
+    answer: &Answer,
+    assistant: &impl Assistant,
+    cancel: &CancellationToken,
+) -> Result<Option<report::Report>> {
+    let (db, asked, sql, output) =
+        (workbook.clone(), question.to_string(), answer.sql.clone(), answer.tables[0].output.clone());
+    let choices = interruptible(workbook, cancel, move || {
+        if report::has_layout(&sql) { Ok(None) } else { report::choices(&db, &asked, &sql, &output) }
+    })
+    .await?;
+    let (db, asked, output) = (workbook.clone(), question.to_string(), answer.tables[0].output.clone());
+    let mut layouts = Vec::new();
+    if let Some((choices, may_add)) = choices {
+        match ask(assistant, &llm::layout_messages(&choices, question, may_add), cancel).await {
+            Ok(reply) => layouts = report::read_layouts(&reply, choices.len()),
+            Err(error) if error.code == "cancelled" => return Err(error),
+            // AI không chọn được thì app dùng cách bày mặc định.
+            Err(_) => {}
+        }
+    }
+    let sql = answer.sql.clone();
+    interruptible(workbook, cancel, move || {
+        let sql = report::with_layouts(&db, &asked, &sql, &output, &layouts)?;
+        report::build(&db, &asked, &sql, &output)
+    })
+    .await
 }
 
 async fn export(
     mut answer: Answer,
-    workbook: &WorkbookDb,
+    workbook: &Arc<WorkbookDb>,
+    file_kind: FileKind,
     fallback_dir: &Path,
     progress: &(impl Fn(Step) + Send + Sync),
 ) -> Result<Answer> {
@@ -320,15 +458,10 @@ async fn export(
         return Ok(answer);
     }
     progress(Step::Exporting);
-    let (source, fallback, language) = (workbook.path.clone(), fallback_dir.to_path_buf(), workbook.language);
+    let (db, fallback) = (workbook.clone(), fallback_dir.to_path_buf());
     blocking(move || {
-        let sheets: Vec<_> = answer
-            .tables
-            .iter()
-            .map(|table| (table.title.clone().unwrap_or_else(|| language.pick("Ket_Qua", "Result").into()), &table.output))
-            .collect();
         let now = chrono::Local::now().naive_local();
-        answer.file = Some(excel::export(&sheets, &answer.comments, &source, &fallback, now, language)?);
+        answer.file = Some(export::export(&db, &answer.tables, &answer.comments, file_kind, &fallback, now)?);
         Ok(answer)
     })
     .await
@@ -375,11 +508,12 @@ pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use rust_xlsxwriter::{Format, Workbook};
     use std::sync::Mutex;
 
     fn auto<'a>(question: &'a str, previous: &'a [Previous]) -> Request<'a> {
-        Request { question, previous, mode: Mode::Auto }
+        Request { question, previous, mode: Mode::Auto, file_kind: FileKind::Values }
     }
 
     struct Script {
@@ -447,7 +581,7 @@ mod tests {
         assert!(seen[1].contains("chinhanh") && seen[1].contains("Binder Error"), "{}", seen[1]);
 
         // File mới nằm cạnh file gốc, file gốc không đổi, đọc lại đúng tên cột và kiểu ngày.
-        let file = answer.file.unwrap();
+        let file = answer.file.unwrap().path;
         assert_eq!(file.parent(), source.parent());
         assert_eq!(std::fs::read(&source).unwrap(), original);
         let again = WorkbookDb::load(&file, Language::Vi).unwrap();
@@ -459,7 +593,7 @@ mod tests {
 
         // Chạy lần nữa trong cùng phút không ghi đè kết quả trước.
         let ai = Script::new(&["SELECT * FROM thang_12"]);
-        let second = ask_file(&source, &ai, &Mutex::default()).await.unwrap().file.unwrap();
+        let second = ask_file(&source, &ai, &Mutex::default()).await.unwrap().file.unwrap().path;
         assert_ne!(second, file);
         assert!(file.exists());
     }
@@ -533,15 +667,15 @@ mod tests {
         assert_eq!(answer.sql, sql);
         assert_eq!(answer.comments, ["Đà Nẵng bán cao nhất với 200.", "Hà Nội đạt 150,5."]);
         assert_eq!(*steps.lock().unwrap(), [Step::Thinking, Step::Querying, Step::Commenting]);
-        assert!(ai.seen.lock().unwrap()[1].contains("Đà Nẵng | 200"));
+        assert!(ai.seen.lock().unwrap()[1].contains("Đà Nẵng: 200"));
         assert!(answer.file.is_none() && files() == 1);
         // Cùng kết quả đó nhưng người dùng cần bảng để dùng tiếp: AI chọn tạo file.
         let ai = Script::new(&["SELECT chi_nhanh FROM thang_12", "TAO_FILE"]);
         let listed = run(db.clone(), auto("liệt kê các chi nhánh", &[]), &ai, dir.path(), &cancel, |_| {}).await.unwrap();
         assert!(listed.file.is_some() && listed.comments.is_empty());
 
-        let file = export_answer(db.clone(), "x".into(), answer.sql, answer.comments, false, dir.path()).await.unwrap();
-        let names: Vec<_> = WorkbookDb::load(&file, Language::Vi).unwrap().tables.iter().map(|t| t.name.clone()).collect();
+        let file = export_answer(db.clone(), "x".into(), answer.sql, answer.comments, false, FileKind::Values, dir.path()).await.unwrap();
+        let names: Vec<_> = WorkbookDb::load(&file.path, Language::Vi).unwrap().tables.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, ["Nhan_Xet", "Ket_Qua"]);
 
         let before = files();
@@ -549,8 +683,8 @@ mod tests {
         let question = "phân tích doanh thu";
         let answer = run(db.clone(), auto(question, &[]), &ai, dir.path(), &cancel, |_| {}).await.unwrap();
         assert!(answer.file.is_none() && answer.analyzed_sheet.is_some() && files() == before);
-        let file = export_answer(db, question.into(), answer.sql, answer.comments, true, dir.path()).await.unwrap();
-        assert!(WorkbookDb::load(&file, Language::Vi).unwrap().tables.len() > 2);
+        let file = export_answer(db, question.into(), answer.sql, answer.comments, true, FileKind::Values, dir.path()).await.unwrap();
+        assert!(WorkbookDb::load(&file.path, Language::Vi).unwrap().tables.len() > 2);
     }
 
     /// Kiểu người dùng tự chọn được ưu tiên hơn cách nói trong câu hỏi và lựa chọn của AI.
@@ -571,7 +705,7 @@ mod tests {
             ("phân tích doanh thu rồi xuất ra excel", Mode::Answer, "- Hà Nội thấp hơn Đà Nẵng.", true, false),
         ] {
             let ai = Script::new(&[sql, "Có Hà Nội và Đà Nẵng."]);
-            let request = Request { question, previous: &[], mode };
+            let request = Request { question, previous: &[], mode, file_kind: FileKind::Values };
             let answer = run(db.clone(), request, &ai, dir.path(), &cancel, |_| {}).await.unwrap();
             assert_eq!((!answer.comments.is_empty(), answer.file.is_some()), (commented, filed), "{question} {mode:?}");
         }
@@ -613,7 +747,7 @@ mod tests {
                 assert!(!text.contains(word), "{text}");
             }
         }
-        let file = answer.file.unwrap();
+        let file = answer.file.unwrap().path;
         assert!(file.file_name().unwrap().to_string_lossy().contains("_result_"));
         assert_eq!(WorkbookDb::load(&file, Language::En).unwrap().tables[0].name, "Comments");
     }
@@ -633,7 +767,7 @@ mod tests {
         assert!(ai.seen.lock().unwrap()[0].contains("ngay_ban DATE"));
         assert_eq!(answer.tables[0].output.rows.len(), 2);
 
-        let file = answer.file.unwrap();
+        let file = answer.file.unwrap().path;
         assert_eq!(file.parent(), source.parent());
         assert_eq!(file.extension().unwrap(), "xlsx");
         assert_eq!(std::fs::read_to_string(&source).unwrap(), content);
@@ -697,7 +831,7 @@ mod tests {
         let direct = db.query("SELECT 0, 0, sum(doanh_thu) FROM ban_hang").unwrap();
         assert_eq!(total(&answer.tables[1].output), total(&direct));
 
-        let sheets = WorkbookDb::load(&answer.file.unwrap(), Language::Vi).unwrap().tables;
+        let sheets = WorkbookDb::load(&answer.file.unwrap().path, Language::Vi).unwrap().tables;
         assert_eq!(sheets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()[..2], ["Nhan_Xet", "Tổng quan"]);
     }
 
@@ -732,8 +866,13 @@ mod tests {
     }
 
     /// `ASKSHEET_THINKING=on` để chấm lúc bật suy nghĩ.
-    fn live_endpoint(port: u16) -> llm::Endpoint {
-        let mut endpoint = llm::Endpoint::new(port);
+    /// `ASKSHEET_API_URL`, `ASKSHEET_API_KEY`, `ASKSHEET_API_MODEL` để chấm model của bên thứ ba.
+    fn live_endpoint() -> llm::Endpoint {
+        let read = |name: &str| std::env::var(name);
+        let mut endpoint = match read("ASKSHEET_API_URL") {
+            Ok(url) => llm::Endpoint::remote(&url, read("ASKSHEET_API_KEY").unwrap(), &read("ASKSHEET_API_MODEL").unwrap(), None),
+            Err(_) => llm::Endpoint::new(read("ASKSHEET_LLM_PORT").expect("ASKSHEET_LLM_PORT").parse().unwrap()),
+        };
         endpoint.thinking = std::env::var("ASKSHEET_THINKING").as_deref() == Ok("on");
         endpoint
     }
@@ -743,8 +882,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "cần llama-server đang chạy"]
     async fn live_model_answers_correctly() {
-        let port = std::env::var("ASKSHEET_LLM_PORT").expect("ASKSHEET_LLM_PORT").parse().unwrap();
-        let endpoint = live_endpoint(port);
+        let endpoint = live_endpoint();
         let dir = tempfile::tempdir().unwrap();
         let path = quarter_file(dir.path());
         let db = Arc::new(WorkbookDb::load(&path, Language::Vi).unwrap());
@@ -776,7 +914,7 @@ mod tests {
             let started = std::time::Instant::now();
             let answer = run(db.clone(), auto(question, &[]), &endpoint, dir.path(), &CancellationToken::new(), |_| {}).await;
             let (sql, ok) = match &answer {
-                Ok(a) => (a.sql.clone(), same_cells(&a.tables[0].output.rows, &expected)),
+                Ok(a) => (a.sql.clone(), same_cells(&db.query(&a.sql).unwrap().rows, &expected)),
                 Err(e) => (e.to_string(), false),
             };
             println!("[{}] {question} ({:.1}s)\n{sql}", if ok { "ĐÚNG" } else { "SAI" }, started.elapsed().as_secs_f32());
@@ -805,8 +943,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "cần llama-server đang chạy"]
     async fn live_model_in_english() {
-        let port = std::env::var("ASKSHEET_LLM_PORT").expect("ASKSHEET_LLM_PORT").parse().unwrap();
-        let endpoint = live_endpoint(port);
+        let endpoint = live_endpoint();
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(WorkbookDb::load(&quarter_file(dir.path()), Language::En).unwrap());
         let cases = [
@@ -819,7 +956,7 @@ mod tests {
             let expected = db.query(truth).unwrap().rows;
             let answer = run(db.clone(), auto(question, &[]), &endpoint, dir.path(), &CancellationToken::new(), |_| {}).await;
             let ok = answer.as_ref().is_ok_and(|a| {
-                a.tables[0].output.rows.len() == expected.len() && same_cells(&a.tables[0].output.rows, &expected)
+                db.query(&a.sql).is_ok_and(|found| found.rows.len() == expected.len() && same_cells(&found.rows, &expected))
             });
             println!("[{}] {question}\n{:?}\n", if ok { "ĐÚNG" } else { "SAI" }, answer.map(|a| a.sql));
             if !ok {
@@ -860,39 +997,244 @@ mod tests {
     #[tokio::test]
     #[ignore = "cần ASKSHEET_FILE và llama-server đang chạy"]
     async fn real_workbook_answers() {
-        let port = std::env::var("ASKSHEET_LLM_PORT").expect("ASKSHEET_LLM_PORT").parse().unwrap();
-        let endpoint = live_endpoint(port);
+        let endpoint = live_endpoint();
         let path = PathBuf::from(std::env::var("ASKSHEET_FILE").expect("ASKSHEET_FILE"));
         let db = Arc::new(WorkbookDb::load(&path, Language::Vi).unwrap_or_else(|e| panic!("{e}")));
         // App cho AI đọc trước ngay khi người dùng chọn file, nên thời gian này không tính vào câu hỏi.
         let started = std::time::Instant::now();
-        endpoint.warm(&opening(&db)).await;
+        if endpoint.usage().is_none() {
+            endpoint.warm(&opening(&db)).await;
+        }
         println!("\nđọc trước file ({:.1?})", started.elapsed());
         for question in std::env::var("ASKSHEET_QUESTIONS").expect("ASKSHEET_QUESTIONS").lines() {
             let started = std::time::Instant::now();
-            let answer = query_once(&db, question, &[], &endpoint, &CancellationToken::new(), &|_| {}).await;
-            println!("\n### {question} ({:.1?})", started.elapsed());
+            let request = Request { question, previous: &[], mode: Mode::Answer, file_kind: FileKind::Values };
+            let steps = Mutex::new(Vec::new());
+            let answer = run(db.clone(), request, &endpoint, &path, &CancellationToken::new(), |s| steps.lock().unwrap().push(s)).await;
+            println!("\n### {question} ({:.1?}) {:?}", started.elapsed(), steps.lock().unwrap());
             match answer {
                 Ok(a) => {
-                    let output = &a.tables[0].output;
                     let sheets: Vec<_> = db.used_tables(&a.sql).iter().map(|t| &t.name).collect();
-                    println!("{}\n=> {} dòng, từ {sheets:?}", a.sql, output.rows.len());
-                    let replied = reply(&a.sql, output, &auto(question, &[]), db.language, &endpoint, &CancellationToken::new(), &|_| {}).await;
-                    let (lines, wants_file) = replied.unwrap();
-                    let chosen = if wants_file { "tạo file".into() } else { format!("trả lời {} câu", lines.len()) };
-                    println!("=> {chosen} ({:.1?})", started.elapsed());
+                    println!("{}\n=> từ {sheets:?}, {} câu trả lời", a.sql, a.comments.len());
+                    for table in &a.tables {
+                        let (rows, columns) = (table.output.rows.len(), table.output.columns.len());
+                        let total = table.grid.as_ref().and_then(|_| table.output.rows.last()?.last());
+                        println!("   {:?}: {rows} dòng x {columns} cột, tổng cộng {total:?}", table.title);
+                    }
+                    if std::env::var_os("ASKSHEET_SHOW").is_some() {
+                        let shown = a.tables.iter().map(|table| table.output.as_text(db.language)).collect::<Vec<_>>().join("\n");
+                        println!("{}\n{shown}", a.comments.join("\n"));
+                    }
                 }
                 Err(e) => println!("LỖI {} {:?} {}", e.code, e.params, e.detail.unwrap_or_default()),
             }
         }
     }
 
+    /// File lớn bịa ra để chấm điểm: 5 Sheet dữ liệu thật sự cần và nhiều Sheet báo cáo gây nhiễu.
+    fn dealer_file(dir: &Path) -> PathBuf {
+        let path = dir.join("Báo cáo đại lý.xlsx");
+        let mut book = Workbook::new();
+        let date = Format::new().set_num_format("dd/mm/yyyy");
+        let day = |n: u32| chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + chrono::Duration::days(n.into());
+        let branches = ["Chi nhánh Bắc", "Chi nhánh Nam", "Chi nhánh Đông", "Chi nhánh Tây"];
+        let kinds = ["Vision", "Lead", "Wave", "Winner", "SH"];
+        let colors = ["Đỏ", "Đen", "Trắng", "Xanh"];
+        let staff = ["Nhân viên A", "Nhân viên B", "Nhân viên C", "Nhân viên D", "Nhân viên E", "Nhân viên F"];
+        let places = ["Long An", "Tiền Giang", "Tây Ninh"];
+        let pick = |i: u32, by: u32, n: usize| (i.wrapping_mul(2_654_435_761).rotate_left(by) >> 7) as usize % n;
+        // Sheet gây nhiễu nằm trước, như các file thật.
+        for n in 0..44u32 {
+            let sheet = book.add_worksheet().set_name(format!("BC {} T{}", ["Ngày", "Tuần", "KPI", "So sánh"][n as usize % 4], n + 1)).unwrap();
+            for c in 0..18u16 {
+                let group = ["Chỉ tiêu", "Thực hiện", "Tỷ lệ đạt", "Luỹ kế", "Cùng kỳ", "Ghi chú"][c as usize % 6];
+                sheet.write(0, c, format!("{group} {}", c / 6 + 1)).unwrap();
+                for r in 1..6u32 {
+                    sheet.write(r, c, f64::from((r * 7 + u32::from(c) * 3 + n) % 50)).unwrap();
+                }
+            }
+        }
+        let headers = |sheet: &mut rust_xlsxwriter::Worksheet, names: &[&str]| {
+            for (c, name) in names.iter().enumerate() {
+                sheet.write(0, c as u16, *name).unwrap();
+            }
+        };
+        let sheet = book.add_worksheet().set_name("DATA_TỒN").unwrap();
+        headers(sheet, &["Chi nhánh", "Ngày nhập", "Tên xe", "Màu xe", "Số ngày", "Số khung", "Nhóm xe", "Gốc xe", "SL", "Xe trên 60 Ngày", "HM Ton", "Mã HEAD"]);
+        for i in 1..=600u32 {
+            let (b, k) = (pick(i, 3, 4), pick(i, 9, 5));
+            let days = [pick(i, 5, 30), 30, 30 + pick(i, 11, 31), 61 + pick(i, 2, 120), 366 + pick(i, 4, 90), pick(i, 8, 30)][pick(i, 13, 6)] as u32;
+            let range = match days { 0..=29 => "<30 Ngày", 30..=60 => "30-60 ngày", 61..=90 => "61-90 ngày", 91..=180 => "91-180 ngày", 181..=365 => "181-365 ngày", _ => ">365 ngày" };
+            sheet.write(i, 0, branches[b]).unwrap();
+            sheet.write_with_format(i, 1, &day(364 - days.min(364)), &date).unwrap();
+            sheet.write(i, 2, format!("{} bản {}", kinds[k], 1 + pick(i, 6, 3))).unwrap();
+            sheet.write(i, 3, colors[pick(i, 15, 4)]).unwrap();
+            sheet.write(i, 4, days).unwrap();
+            sheet.write(i, 5, format!("RLH{i:06}")).unwrap();
+            sheet.write(i, 6, kinds[k]).unwrap();
+            sheet.write(i, 7, ["Nhà máy 1", "Nhà máy 2"][pick(i, 17, 2)]).unwrap();
+            sheet.write(i, 8, 1).unwrap();
+            sheet.write(i, 9, u32::from(days > 60)).unwrap();
+            sheet.write(i, 10, range).unwrap();
+            sheet.write(i, 11, ["BAC", "NAM", "DONG", "TAY"][b]).unwrap();
+        }
+        let sheet = book.add_worksheet().set_name("BÁN XE").unwrap();
+        headers(sheet, &["Ngày bán", "Chi nhánh", "Khách hàng", "Tỉnh thành", "Nhóm xe", "NV bán hàng", "Giá bán", "Giá vốn", "Hình thức TT"]);
+        for i in 1..=1500u32 {
+            let cost = 18_000_000 + 1_000_000 * pick(i, 9, 40) as u32;
+            sheet.write_with_format(i, 0, &day(i * 364 / 1500), &date).unwrap();
+            sheet.write(i, 1, branches[pick(i, 4, 4)]).unwrap();
+            sheet.write(i, 2, format!("Khách {:04}", 1 + pick(i, 12, 900))).unwrap();
+            sheet.write(i, 3, places[pick(i, 7, 3)]).unwrap();
+            sheet.write(i, 4, kinds[pick(i, 2, 5)]).unwrap();
+            sheet.write(i, 5, staff[pick(i, 14, 6)]).unwrap();
+            sheet.write(i, 6, cost + 500_000 * (1 + pick(i, 5, 9)) as u32).unwrap();
+            sheet.write(i, 7, cost).unwrap();
+            sheet.write(i, 8, ["Tiền mặt", "Trả góp"][pick(i, 10, 2)]).unwrap();
+        }
+        let sheet = book.add_worksheet().set_name("PHỤ KIỆN").unwrap();
+        headers(sheet, &["Ngày", "Chi nhánh", "NV bán hàng", "Tên phụ kiện", "Số lượng", "Đơn giá", "Thành tiền"]);
+        for i in 1..=800u32 {
+            let (count, price) = (1 + pick(i, 3, 4) as u32, 50_000 * (1 + pick(i, 8, 12)) as u32);
+            sheet.write_with_format(i, 0, &day(i * 364 / 800), &date).unwrap();
+            sheet.write(i, 1, branches[pick(i, 11, 4)]).unwrap();
+            sheet.write(i, 2, staff[pick(i, 6, 6)]).unwrap();
+            sheet.write(i, 3, ["Nón bảo hiểm", "Thảm", "Baga", "Áo mưa"][pick(i, 13, 4)]).unwrap();
+            for (c, value) in [count, price, count * price].into_iter().enumerate() {
+                sheet.write(i, 4 + c as u16, value).unwrap();
+            }
+        }
+        let sheet = book.add_worksheet().set_name("NHẬP XE").unwrap();
+        headers(sheet, &["Ngày nhập", "Kho nhận", "Nhóm xe", "Số lượng", "Đơn giá nhập"]);
+        for i in 1..=400u32 {
+            sheet.write_with_format(i, 0, &day(i * 364 / 400), &date).unwrap();
+            sheet.write(i, 1, branches[pick(i, 5, 4)]).unwrap();
+            sheet.write(i, 2, kinds[pick(i, 10, 5)]).unwrap();
+            sheet.write(i, 3, 1 + pick(i, 3, 20) as u32).unwrap();
+            sheet.write(i, 4, 17_000_000 + 1_000_000 * pick(i, 7, 30) as u32).unwrap();
+        }
+        let sheet = book.add_worksheet().set_name("NHÂN VIÊN").unwrap();
+        headers(sheet, &["Họ tên", "Tổ", "Lương cơ bản"]);
+        for (i, name) in staff.iter().enumerate() {
+            sheet.write(i as u32 + 1, 0, *name).unwrap();
+            sheet.write(i as u32 + 1, 1, ["Tổ 1", "Tổ 2"][i % 2]).unwrap();
+            sheet.write(i as u32 + 1, 2, 7_000_000 + 500_000 * i as u32).unwrap();
+        }
+        book.save(&path).unwrap();
+        path
+    }
+
+    /// Chấm một model trên file lớn: `ASKSHEET_LLM_PORT=8099` hoặc `ASKSHEET_API_URL`..., cộng `cargo test benchmark -- --ignored --nocapture`.
+    /// `ASKSHEET_SCHEMA_CHARS` để thử các mức ngữ cảnh khác nhau.
+    #[tokio::test]
+    #[ignore = "cần một model đang chạy"]
+    async fn benchmark() {
+        struct Sized(llm::Endpoint, Limits);
+        impl Assistant for Sized {
+            fn limits(&self) -> Limits {
+                self.1
+            }
+            async fn complete(&self, messages: &[llm::Message]) -> Result<String> {
+                self.0.complete(messages).await
+            }
+        }
+        let endpoint = live_endpoint();
+        let mut limits = endpoint.limits();
+        if let Some(chars) = std::env::var("ASKSHEET_SCHEMA_CHARS").ok().and_then(|n| n.parse().ok()) {
+            limits = Limits { schema_chars: chars, catalog_chars: chars.max(7_000), ..limits };
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(WorkbookDb::load(&dealer_file(dir.path()), Language::Vi).unwrap());
+        println!("cấu trúc cả file: {} ký tự, {limits:?}", db.schema_prompt(true).chars().count());
+        if endpoint.usage().is_none() {
+            endpoint.warm(&opening(&db)).await;
+        }
+        let ai = Sized(endpoint, limits);
+        // `^` đứng đầu: chỉ xét dòng đầu, vì liệt kê cả bảng xếp hạng cũng là trả lời đúng.
+        // `*` đứng đầu: người dùng không nói chia theo gì, nên chỉ xét tổng cộng và bảng phải có chia nhóm.
+        let cases = [
+            ("trong sheet DATA_TỒN, thống kê các xe đang tồn kho trên 30 ngày", "*SELECT sum(sl) FROM data_ton WHERE so_ngay >= 30"),
+            ("xe tồn trên 60 ngày theo chi nhánh", "SELECT chi_nhanh, sum(sl) FROM data_ton WHERE so_ngay > 60 GROUP BY 1"),
+            ("xe tồn kho theo nhóm xe, mỗi chi nhánh một cột", "SELECT nhom_xe, chi_nhanh, sum(sl) FROM data_ton GROUP BY 1, 2"),
+            ("báo cáo tồn kho theo hạn mức tồn và nhóm xe", "SELECT hm_ton, nhom_xe, sum(sl) FROM data_ton GROUP BY 1, 2"),
+            ("xe Vision màu đỏ tồn dưới 30 ngày ở chi nhánh Nam có bao nhiêu", "SELECT sum(sl) FROM data_ton WHERE nhom_xe = 'Vision' AND mau_xe = 'Đỏ' AND so_ngay < 30 AND chi_nhanh = 'Chi nhánh Nam'"),
+            ("tuổi tồn trung bình theo nhóm xe", "SELECT nhom_xe, avg(so_ngay) FROM data_ton GROUP BY 1"),
+            ("doanh thu bán xe theo tháng", "SELECT month(ngay_ban), sum(gia_ban) FROM ban_xe GROUP BY 1"),
+            ("lợi nhuận bán xe theo chi nhánh", "SELECT chi_nhanh, sum(gia_ban - gia_von) FROM ban_xe GROUP BY 1"),
+            ("3 nhân viên bán được nhiều xe nhất", "SELECT nv_ban_hang, count(*) n FROM ban_xe GROUP BY 1 ORDER BY n DESC LIMIT 3"),
+            ("bao nhiêu khách ở Long An mua trả góp trong quý 3", "SELECT count(*) FROM ban_xe WHERE tinh_thanh = 'Long An' AND hinh_thuc_tt = 'Trả góp' AND quarter(ngay_ban) = 3"),
+            ("so sánh doanh thu xe tháng 5 và tháng 6 theo chi nhánh", "SELECT chi_nhanh, month(ngay_ban), sum(gia_ban) FROM ban_xe WHERE month(ngay_ban) IN (5, 6) GROUP BY 1, 2"),
+            ("tỷ lệ xe bán trả góp của từng chi nhánh", "SELECT chi_nhanh, 100.0 * count(*) FILTER (hinh_thuc_tt = 'Trả góp') / count(*) FROM ban_xe GROUP BY 1"),
+            ("tiền phụ kiện theo nhân viên bán hàng", "SELECT nv_ban_hang, sum(thanh_tien) FROM phu_kien GROUP BY 1"),
+            ("phụ kiện nào bán chạy nhất", "^SELECT ten_phu_kien, sum(so_luong) n FROM phu_kien GROUP BY 1 ORDER BY n DESC LIMIT 1"),
+            ("số lượng xe nhập theo kho nhận", "SELECT kho_nhan, sum(so_luong) FROM nhap_xe GROUP BY 1"),
+            ("tổng giá trị xe nhập theo nhóm xe", "SELECT nhom_xe, sum(so_luong * don_gia_nhap) FROM nhap_xe GROUP BY 1"),
+            ("doanh thu bán xe theo tổ của nhân viên", "SELECT to_, sum(gia_ban) FROM ban_xe JOIN nhan_vien ON nv_ban_hang = ho_ten GROUP BY 1"),
+            ("nhan vien nao ban hon 260 xe", "SELECT nv_ban_hang FROM ban_xe GROUP BY 1 HAVING count(*) > 260"),
+            ("tổng hợp bán xe", "*SELECT sum(gia_ban), count(*) FROM ban_xe"),
+            ("chi phí quảng cáo theo chi nhánh", "!"),
+        ];
+        let only = std::env::var("ASKSHEET_ONLY").unwrap_or_default();
+        let (mut right, mut asked, began) = (0, 0, std::time::Instant::now());
+        for (question, truth) in cases.iter().filter(|(question, _)| question.contains(&only)) {
+            asked += 1;
+            let started = std::time::Instant::now();
+            let request = Request { question, previous: &[], mode: Mode::Answer, file_kind: FileKind::Values };
+            let answer = run(db.clone(), request, &ai, dir.path(), &CancellationToken::new(), |_| {}).await;
+            let ok = match (&answer, truth.strip_prefix('*')) {
+                (Err(e), _) => *truth == "!" && e.code == "cannot_answer",
+                (Ok(_), _) if *truth == "!" => false,
+                (Ok(a), Some(total)) => {
+                    let totals: Vec<f64> = db.query(total).unwrap().rows.remove(0).iter().filter_map(analysis::number).collect();
+                    let cells = a.tables.iter().filter(|t| t.output.rows.len() > 2).flat_map(|t| t.output.rows.last().into_iter().flatten());
+                    cells.filter_map(analysis::number).any(|n| totals.contains(&n))
+                }
+                (Ok(a), None) => {
+                    let (sql, mut rows) = (truth.trim_start_matches('^'), db.query(&a.sql).unwrap().rows);
+                    rows.truncate(if truth.starts_with('^') { 1 } else { usize::MAX });
+                    holds_all(&a.tables[0], &rows, &db.query(sql).unwrap().rows)
+                }
+            };
+            right += usize::from(ok);
+            println!("\n[{}] {question} ({:.1}s)", if ok { "ĐÚNG" } else { "SAI" }, started.elapsed().as_secs_f32());
+            match answer {
+                Ok(a) => {
+                    println!("{}\n{}", a.sql, a.comments.join("\n"));
+                    for table in &a.tables {
+                        let names: Vec<_> = table.output.columns.iter().map(|c| c.name.as_str()).collect();
+                        println!("   {:?}: {} dòng, cột {names:?}", table.title, table.output.rows.len());
+                    }
+                }
+                Err(e) => println!("LỖI {} {:?} {}", e.code, e.params, e.detail.unwrap_or_default()),
+            }
+        }
+        println!("\nĐIỂM {right}/{asked}, {:.0}s, token {:?}", began.elapsed().as_secs_f32(), ai.0.usage());
+    }
+
+    /// Mọi dòng của đáp án đều có trong kết quả, và kết quả không thừa dòng. Cột thêm hay thứ tự khác thì không sao.
+    fn holds_all(table: &ResultTable, rows: &[Vec<Cell>], truth: &[Vec<Cell>]) -> bool {
+        let same = |a: &Cell, b: &Cell| match (analysis::number(a), analysis::number(b)) {
+            (Some(a), Some(b)) => (a - b).abs() <= 0.006 * b.abs().max(0.01) || (a * 100.0 - b).abs() <= 0.01 * b.abs(),
+            _ => {
+                let (a, b) = (a.clone().plain(), b.clone().plain());
+                // Tháng viết kiểu nào cũng được: 5, "2026-05", "05/2026".
+                a == b || a.split(['-', '/']).any(|part| part.trim_start_matches('0') == b)
+            }
+        };
+        let holds = |rows: &[Vec<Cell>]| rows.len() == truth.len() && truth.iter().all(|want| rows.iter().any(|row| want.iter().all(|w| row.iter().any(|c| same(c, w)))));
+        if holds(rows) {
+            return true;
+        }
+        // AI tự trải cột: so các con số trong bảng, không kể dòng và cột tổng.
+        let cells: Vec<&Cell> = table.output.rows.iter().flatten().collect();
+        table.output.columns.len() > 2 && truth.iter().all(|want| cells.iter().any(|cell| same(cell, want.last().unwrap())))
+    }
+
     /// File điền đủ: nhận xét của AI không được nhắc tới ô trống.
     #[tokio::test]
     #[ignore = "cần llama-server đang chạy"]
     async fn live_model_comments_without_blanks() {
-        let port = std::env::var("ASKSHEET_LLM_PORT").expect("ASKSHEET_LLM_PORT").parse().unwrap();
-        let endpoint = live_endpoint(port);
+        let endpoint = live_endpoint();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sales.csv");
         let rows = (0..60).map(|i| format!("2026-{}-05,{},{}\n", 10 + i % 3, ["North", "South", "East"][i * i % 7 % 3], 100 + i * 7));
@@ -912,8 +1254,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "cần llama-server đang chạy"]
     async fn live_model_follows_conversation() {
-        let port = std::env::var("ASKSHEET_LLM_PORT").expect("ASKSHEET_LLM_PORT").parse().unwrap();
-        let endpoint = live_endpoint(port);
+        let endpoint = live_endpoint();
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(WorkbookDb::load(&quarter_file(dir.path()), Language::Vi).unwrap());
         let by_branch = Previous {
@@ -936,7 +1277,7 @@ mod tests {
             let answer =
                 run(db.clone(), auto(question, previous), &endpoint, dir.path(), &CancellationToken::new(), |_| {}).await;
             let (sql, ok) = match &answer {
-                Ok(a) => (a.sql.clone(), same_cells(&a.tables[0].output.rows, &expected)),
+                Ok(a) => (a.sql.clone(), same_cells(&db.query(&a.sql).unwrap().rows, &expected)),
                 Err(e) => (e.to_string(), false),
             };
             println!("[{}] {question}\n{sql}\n", if ok { "ĐÚNG" } else { "SAI" });

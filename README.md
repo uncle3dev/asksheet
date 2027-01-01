@@ -4,11 +4,11 @@
 
 <h1 align="center">AskSheet</h1>
 
-A desktop app that answers questions about your Excel and CSV files in Vietnamese or English, running entirely on your own computer. Drop in a file and type what you need. Questions are answered in the chat, and requests for data come back as a new Excel file. The original file is never modified.
+A desktop app that answers questions about your Excel and CSV files in Vietnamese or English, using an AI model that runs on your own computer. Drop in a file and type what you need. Questions are answered in the chat, and requests for data come back as a new Excel file. The original file is never modified.
 
-- **Private:** the AI model runs locally. Your data never leaves the machine.
+- **Private:** the AI model runs locally and your data never leaves the machine, unless you choose to [use a model through an API](#using-a-model-through-an-api).
 - **One installer:** `llama-server` and the libraries it needs are bundled. No Python, Node.js or Ollama required.
-- **Knows when a file is not needed:** a question gets an answer and a few comments next to the figures, with an **Export to Excel** button if you want a file. The app calculates every figure; sentences containing a number that is not in the result are dropped.
+- **Knows when a file is not needed:** a question gets an answer and a few comments next to the figures, with an **Export to Excel** button if you want a file, with plain figures or with [working formulas](#figures-or-formulas). The app calculates every figure; sentences containing a number that is not in the result are dropped.
 - **Handles large workbooks:** when a workbook has too many sheets for the AI to read at once, it first picks the sheets it needs and tells you which ones it used.
 - **Works offline:** the AI model (Gemma 4 E4B, 5 GB) is downloaded once on first launch. The download resumes if interrupted and is verified with SHA-256.
 
@@ -60,6 +60,10 @@ The AI uses your graphics card (GPU) when it can, including the one built into I
 
 The AI starts reading the structure of a file (sheet names, column names and a few sample rows) as soon as you add it, while you type. It remembers what it read, so the next questions start sooner too.
 
+### Uninstalling
+
+Uninstalling the app on Windows also deletes the downloaded AI model, the cache, your chats, the settings and the saved API key. Your Excel files stay, including the ones the app created. Updating deletes nothing.
+
 ### Changing the file
 
 Each chat answers from the file you added, until you choose another one: click the file name in the message box, or drop a new file into the window. To ask about a result, choose the Excel file the app created.
@@ -71,6 +75,22 @@ Choose below the chat box:
 - **Automatic** (default): the AI decides whether to answer in the chat or create a file.
 - **Analysis only:** never creates a file. You can still click **Export to Excel**.
 - **Analysis + file:** comments in the chat and creates an Excel file every time.
+
+### Figures or formulas
+
+Next to **Export to Excel**, choose what the new file contains:
+
+- **Figures only** (default): the calculated figures.
+- **With formulas → Copy the data sheet:** the new file includes a copy of the data sheet, and the table is made of formulas that read it. Conditions such as "over 30 days" sit in their own cells, so you can change them. Profit (price minus cost) and amounts (quantity times price) are written as formulas too.
+- **With formulas → Link to the original file:** the formulas read the original workbook. Change the original, then click **Update** in Excel. Do not rename or move it. Linking needs an Excel file as the source; otherwise the app copies the data instead.
+
+The app checks every formula against its own result before saving. If a calculation cannot be written as a correct formula, the file contains the figures only and the app says so.
+
+### Using a model through an API
+
+Under **Settings → AI model → Through an API**, enter the base URL and API key of any provider with an OpenAI-style API, get its list of models and choose one. A server on your own computer, such as LM Studio, needs no key. You can also do this on the setup screen instead of downloading the 5 GB model. The AI on your computer is shut down while an API model is in use.
+
+The app then sends your questions, sheet and column names, a few sample rows, the values of category columns and the result tables to that provider. The Excel file itself is not sent, and calculations still run on your computer. The key is kept in the password store of your operating system. The provider charges you by the amount of text, shown in tokens under each answer.
 
 ### Using a different model
 
@@ -111,7 +131,7 @@ To check accuracy against the real model, start `llama-server` on port 8099 with
 ASKSHEET_LLM_PORT=8099 cargo test --manifest-path src-tauri/Cargo.toml live_model -- --ignored --nocapture
 ```
 
-Set `ASKSHEET_THINKING=on` to test with thinking turned on.
+Set `ASKSHEET_THINKING=on` to test with thinking turned on. To score a model on a larger made-up workbook, run `benchmark` instead of `live_model`. To test a model through an API, set `ASKSHEET_API_URL`, `ASKSHEET_API_KEY` and `ASKSHEET_API_MODEL` instead of `ASKSHEET_LLM_PORT`.
 
 ### Project structure
 
@@ -124,16 +144,24 @@ src-tauri/
   src/engine.rs         llama-server lifecycle
   src/diagnostics.rs    GPU or CPU, speed and the support report
   src/model.rs          Finds, downloads and verifies the model
-  src/excel.rs          Reads and writes Excel files
+  src/provider.rs       Models through an API: address, key and model list
+  src/excel.rs          Reads Excel files
   src/csv_file.rs       Reads CSV files
   src/db.rs             DuckDB, safe column names, SQL checks
   src/llm.rs            Prompts and model calls
   src/analysis.rs       Computed summaries for analysis requests
   src/sheets.rs         Picks the sheets to use in large workbooks
+  src/spec.rs           Understands the generated SQL
+  src/guard.rs          Checks the SQL against the question
+  src/report.rs         Lays out grouped and cross-tab reports
+  src/export.rs         Writes the result to a new Excel file
+  src/formula.rs        Turns a result into Excel formulas and checks them
+  src/external.rs       Links a new file to the original workbook
   src/delivery.rs       Answer in the chat or create a file
   src/pipeline.rs       Question → SQL → one automatic repair → answer or new file
   src/update.rs         Finds, downloads and installs new versions
   src/commands.rs       Commands called by the interface
+  windows/              What the uninstallers delete
 scripts/fetch-sidecar.mjs    Downloads llama-server (pinned version and SHA-256)
 scripts/update-manifest.sh   Signs the installers and writes latest.json
 .github/workflows/build.yml  Tests, builds for Windows, tag and release

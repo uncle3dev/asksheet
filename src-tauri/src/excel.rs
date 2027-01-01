@@ -1,19 +1,13 @@
-//! Đọc Excel (calamine) và CSV từ đường dẫn gốc và ghi kết quả ra file mới (rust_xlsxwriter).
+//! Đọc Excel (calamine) và CSV từ đường dẫn gốc.
 
-use std::{
-    collections::HashSet,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashSet, path::Path};
 
 use calamine::{open_workbook_auto, Data, Reader, SheetType};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use rust_xlsxwriter::{Format, FormatAlign, Workbook, Worksheet, XlsxError};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     csv_file,
-    db::{Cell, ColumnFormat, QueryOutput},
     error::{AppError, Result},
     text::{fold, unique, Language},
 };
@@ -22,9 +16,6 @@ const EXTENSIONS: [&str; 5] = ["xlsx", "xls", "xlsm", "xlsb", CSV];
 const CSV: &str = "csv";
 /// Số dòng dữ liệu tối đa của một Sheet, đã trừ dòng tiêu đề.
 pub const MAX_ROWS: usize = 1_048_575;
-const MAX_COLUMNS: usize = 16_384;
-/// Số nguyên lớn hơn mức này bị Excel làm tròn nên phải ghi dạng text.
-const MAX_EXACT_INT: i128 = 1 << 53;
 
 pub struct SheetData {
     pub name: String,
@@ -32,6 +23,10 @@ pub struct SheetData {
     pub rows: Vec<Vec<Data>>,
     /// Đã bỏ dòng "Tổng cộng" ở cuối để không bị cộng hai lần.
     pub total_row_removed: bool,
+}
+
+pub fn is_csv(path: &Path) -> bool {
+    extension(path) == CSV
 }
 
 fn extension(path: &Path) -> String {
@@ -81,15 +76,42 @@ pub fn read(path: &Path, language: Language) -> Result<Vec<SheetData>> {
     Ok(sheets)
 }
 
+/// Một Sheet kèm vị trí của từng dòng và cột trong file (đếm từ 0), để công thức trỏ đúng ô.
+pub struct Located {
+    pub sheet: SheetData,
+    pub rows: Vec<u32>,
+    pub columns: Vec<usize>,
+}
+
+/// Đọc lại đúng một Sheet trong file gốc. `None` khi Sheet đó không còn.
+pub fn read_located(path: &Path, name: &str, language: Language) -> Result<Option<Located>> {
+    let error = |e: calamine::Error| AppError::new("file_read").detail(e);
+    let mut workbook = open_workbook_auto(path).map_err(error)?;
+    let range = workbook.worksheet_range(name).map_err(error)?;
+    let (top, left) = range.start().unwrap_or_default();
+    let rows = range.rows().map(<[Data]>::to_vec).collect();
+    Ok(locate(name.into(), rows, language, |cell| matches!(cell, Data::String(_))).map(|mut located| {
+        located.rows.iter_mut().for_each(|row| *row += top);
+        located.columns.iter_mut().for_each(|column| *column += left as usize);
+        located
+    }))
+}
+
 /// Tìm dòng tiêu đề, bỏ dòng/cột trống. Trả về `None` nếu Sheet không có dữ liệu.
 /// `is_label`: ô này là chữ, có thể là tên cột.
-pub fn shape(
+pub fn shape(name: String, rows: Vec<Vec<Data>>, language: Language, is_label: impl Fn(&Data) -> bool) -> Option<SheetData> {
+    locate(name, rows, language, is_label).map(|located| located.sheet)
+}
+
+fn locate(
     name: String,
     mut rows: Vec<Vec<Data>>,
     language: Language,
     is_label: impl Fn(&Data) -> bool,
-) -> Option<SheetData> {
-    rows.retain(|row| row.iter().any(|cell| !is_blank(cell)));
+) -> Option<Located> {
+    let filled_row = |row: &[Data]| row.iter().any(|cell| !is_blank(cell));
+    let mut places: Vec<u32> = (0..rows.len() as u32).filter(|&r| filled_row(&rows[r as usize])).collect();
+    rows.retain(|row| filled_row(row));
 
     let filled = |row: &[Data]| row.iter().filter(|cell| !is_blank(cell)).count();
     let head = &rows[..rows.len().min(50)];
@@ -101,7 +123,10 @@ pub fn shape(
         filled(row) * 2 > widest && texts * 2 > filled(row)
     });
     let header = match header_at {
-        Some(at) => rows.drain(..=at).next_back()?,
+        Some(at) => {
+            places.drain(..=at);
+            rows.drain(..=at).next_back()?
+        }
         None => Vec::new(),
     };
 
@@ -134,8 +159,9 @@ pub fn shape(
     let total_row_removed = rows.len() > 1 && rows.last().is_some_and(|row| is_total_row(row));
     if total_row_removed {
         rows.pop();
+        places.pop();
     }
-    Some(SheetData { name, headers, rows, total_row_removed })
+    Some(Located { sheet: SheetData { name, headers, rows, total_row_removed }, rows: places, columns: keep })
 }
 
 fn is_total_row(row: &[Data]) -> bool {
@@ -187,159 +213,6 @@ pub fn cell_text(cell: &Data) -> Option<String> {
     })
 }
 
-/// Ghi kết quả ra một file mới cạnh file gốc; nếu thư mục đó không ghi được thì
-/// dùng `fallback_dir`. Không bao giờ ghi đè file có sẵn.
-pub fn export(
-    sheets: &[(String, &QueryOutput)],
-    comments: &[String],
-    source: &Path,
-    fallback_dir: &Path,
-    now: NaiveDateTime,
-    language: Language,
-) -> Result<PathBuf> {
-    let bytes = render(sheets, comments, language).map_err(|e| AppError::new("export_failed").detail(e))?;
-    let stem = result_stem(source, now, language);
-    let beside = source.parent().unwrap_or(fallback_dir);
-    write_new(beside, &stem, &bytes)
-        .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::StorageFull {
-                return Err(error);
-            }
-            std::fs::create_dir_all(fallback_dir)?;
-            write_new(fallback_dir, &stem, &bytes)
-        })
-        .map_err(|e| AppError::io("export_failed", &e))
-}
-
-/// "Bán hàng.xlsx" → "Bán hàng_ket_qua_20261231_1708". Chạy tiếp trên file kết quả
-/// thì thay timestamp chứ không nối dài tên.
-fn result_stem(source: &Path, now: NaiveDateTime, language: Language) -> String {
-    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-    let at = [Language::Vi, Language::En].iter().filter_map(|l| stem.rfind(result_mark(*l))).max();
-    let base = at.map_or(&*stem, |at| &stem[..at]);
-    format!("{base}{}{}", result_mark(language), now.format("%Y%m%d_%H%M"))
-}
-
-fn result_mark(language: Language) -> &'static str {
-    language.pick("_ket_qua_", "_result_")
-}
-
-fn write_new(dir: &Path, stem: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    for n in 1.. {
-        let name = if n == 1 { format!("{stem}.xlsx") } else { format!("{stem}_{n}.xlsx") };
-        let path = dir.join(name);
-        match std::fs::File::create_new(&path) {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(bytes) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
-                    return Err(error);
-                }
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
-}
-
-fn render(
-    sheets: &[(String, &QueryOutput)],
-    comments: &[String],
-    language: Language,
-) -> std::result::Result<Vec<u8>, XlsxError> {
-    let mut workbook = Workbook::new();
-    let mut taken = HashSet::new();
-    if !comments.is_empty() {
-        let sheet = workbook.add_worksheet().set_name(sheet_name(language.pick("Nhan_Xet", "Comments"), &mut taken))?;
-        sheet.write_string_with_format(0, 0, language.pick("Nhận xét", "Comments"), &Format::new().set_bold())?;
-        let wrap = Format::new().set_text_wrap();
-        for (r, comment) in comments.iter().enumerate() {
-            sheet.write_string_with_format(r as u32 + 1, 0, comment, &wrap)?;
-        }
-        sheet.set_column_width(0, 100)?;
-    }
-    for (name, output) in sheets {
-        let sheet = workbook.add_worksheet().set_name(sheet_name(name, &mut taken))?;
-        write_table(sheet, output)?;
-    }
-    workbook.save_to_buffer()
-}
-
-/// Tên Sheet hợp lệ: tối đa 31 ký tự, không có ký tự cấm, không trùng.
-fn sheet_name(name: &str, taken: &mut HashSet<String>) -> String {
-    let clean: String = name.chars().filter(|c| !"[]:*?/\\'".contains(*c)).take(27).collect();
-    let clean = clean.trim();
-    unique(if clean.is_empty() { "Sheet" } else { clean }.to_string(), "_", taken)
-}
-
-fn write_table(sheet: &mut Worksheet, output: &QueryOutput) -> std::result::Result<(), XlsxError> {
-    if output.columns.len() > MAX_COLUMNS || output.rows.len() > MAX_ROWS {
-        return Err(XlsxError::RowColumnLimitError);
-    }
-    let header = Format::new()
-        .set_bold()
-        .set_background_color("#E2F0E8")
-        .set_align(FormatAlign::VerticalCenter)
-        .set_text_wrap();
-    let formats: Vec<Format> = output
-        .columns
-        .iter()
-        .map(|column| match column.format {
-            ColumnFormat::Integer => Format::new().set_num_format("#,##0"),
-            ColumnFormat::Decimal => Format::new().set_num_format("#,##0.00"),
-            ColumnFormat::Date => Format::new().set_num_format("dd/mm/yyyy"),
-            ColumnFormat::DateTime => Format::new().set_num_format("dd/mm/yyyy hh:mm"),
-            ColumnFormat::Plain => Format::new(),
-        })
-        .collect();
-
-    for (c, column) in output.columns.iter().enumerate() {
-        sheet.write_string_with_format(0, c as u16, &column.name, &header)?;
-    }
-    for (r, row) in output.rows.iter().enumerate() {
-        let r = r as u32 + 1;
-        for (c, cell) in row.iter().enumerate() {
-            let (c, format) = (c as u16, &formats[c]);
-            match cell {
-                Cell::Null => {}
-                Cell::Bool(value) => {
-                    sheet.write_boolean(r, c, *value)?;
-                }
-                Cell::Int(value) if value.abs() > MAX_EXACT_INT => {
-                    sheet.write_string(r, c, value.to_string())?;
-                }
-                Cell::Int(value) => {
-                    sheet.write_number_with_format(r, c, *value as f64, format)?;
-                }
-                Cell::Float(value) => {
-                    sheet.write_number_with_format(r, c, *value, format)?;
-                }
-                Cell::DateTime(value) => {
-                    // Excel không biểu diễn được ngày trước 1900.
-                    let value = value.with_nanosecond(0).unwrap_or(*value);
-                    if sheet.write_datetime_with_format(r, c, value, format).is_err() {
-                        sheet.write_string(r, c, value.format("%d/%m/%Y").to_string())?;
-                    }
-                }
-                Cell::Text(value) => {
-                    // Một ô Excel chứa tối đa 32.767 ký tự.
-                    let text: String = value.chars().take(32_767).collect();
-                    sheet.write_string(r, c, text)?;
-                }
-            }
-        }
-    }
-    sheet.set_freeze_panes(1, 0)?;
-    if !output.columns.is_empty() {
-        sheet.autofilter(0, 0, output.rows.len() as u32, output.columns.len() as u16 - 1)?;
-    }
-    sheet.set_autofit_max_width(420);
-    sheet.autofit();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,15 +258,5 @@ mod tests {
     fn branch_named_tong_kho_is_not_a_total_row() {
         assert!(!is_total_row(&[s("Tổng kho miền Bắc"), Data::Float(1.0)]));
         assert!(is_total_row(&[Data::Empty, s("TỔNG")]));
-    }
-
-    #[test]
-    fn result_name_does_not_pile_up_timestamps() {
-        let now = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap().and_hms_opt(17, 8, 0).unwrap();
-        let first = result_stem(Path::new("/a/Bán hàng.xlsx"), now, Language::Vi);
-        assert_eq!(first, "Bán hàng_ket_qua_20261231_1708");
-        let again = Path::new("/a").join(format!("{first}.xlsx"));
-        assert_eq!(result_stem(&again, now, Language::Vi), first);
-        assert_eq!(result_stem(&again, now, Language::En), "Bán hàng_result_20261231_1708");
     }
 }

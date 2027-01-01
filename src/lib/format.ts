@@ -10,6 +10,8 @@ const byLanguage = { vi: formats('vi-VN'), en: formats('en-US') }
 const current = () => byLanguage[language.value]
 
 export const formatCount = (value: number) => current().integer.format(value)
+/** Giá cho một triệu token, vd 0.28. */
+export const formatPrice = (usd: number) => String(Number(usd.toPrecision(3)))
 export const formatGb = (bytes: number) => `${current().gigabyte.format(bytes / 1e9)} GB`
 
 export function formatCell(value: CellValue, format: ColumnFormat): string {

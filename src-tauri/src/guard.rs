@@ -2,9 +2,14 @@
 //! vd: file không có chi phí mà trả về SUM(doanh_thu) AS "Tổng chi phí".
 //! Số ra sai mà nhìn vẫn hợp lý, nên không thể chỉ trông vào lời dặn trong prompt.
 
+use std::{collections::HashSet, sync::LazyLock};
+
+use regex::Regex;
+
 use crate::{
-    db::Table,
+    db::{ColumnRole, Table},
     delivery::summarizes,
+    report::ranges_beyond,
     text::{fold, Language},
 };
 
@@ -78,6 +83,123 @@ pub fn asked_column<'a>(question: &str, tables: &[&'a Table]) -> Option<&'a str>
     columns.max_by_key(|c| c.name.chars().count()).map(|c| c.alias.as_str())
 }
 
+/// Những chỗ câu SQL không khớp với file hoặc với câu hỏi, viết để AI đọc và sửa.
+/// `conditions`: các cặp (cột, giá trị chữ) câu SQL dùng để lọc.
+pub fn mistakes(sql: &str, question: &str, conditions: &[(String, String)], used: &[&Table], named: &[&Table]) -> Vec<String> {
+    let mut found = Vec::new();
+    if !named.is_empty() && !used.iter().any(|table| named.iter().any(|n| n.alias == table.alias)) {
+        let names: Vec<_> = named.iter().map(|table| table.alias.as_str()).collect();
+        found.push(format!("Người dùng chỉ định bảng {}, phải lấy dữ liệu từ bảng đó.", names.join(", ")));
+    }
+    for (alias, value) in conditions {
+        // Cột cùng tên ở nhiều Sheet: chỉ báo khi không Sheet nào có giá trị đó.
+        let columns: Vec<_> = used.iter().flat_map(|t| &t.columns).filter(|c| c.alias == *alias).collect();
+        let listed = !columns.is_empty() && columns.iter().all(|c| !c.values.is_empty());
+        let value = fold(value);
+        if listed && !columns.iter().flat_map(|c| &c.values).any(|known| fold(known).contains(&value)) {
+            let known: Vec<_> = columns[0].values.iter().map(|known| format!("'{known}'")).collect();
+            found.push(format!("Cột {alias} không có giá trị '{value}'. Cột này chỉ có: {}.", known.join(", ")));
+        }
+    }
+    let words: HashSet<&str> = sql.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+    let missing: Vec<_> = asked_groups(question, used).into_iter().filter(|alias| !words.contains(alias)).collect();
+    if !missing.is_empty() {
+        found.push(format!("Câu hỏi muốn chia theo cả {}, nên phải có trong SELECT và GROUP BY.", missing.join(", ")));
+    }
+    found
+}
+
+static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:(tren|hon|qua|over|above|more than)|(duoi|under|below|less than)) (\d+(?:[.,]\d+)?) ?([a-z]+)").unwrap()
+});
+
+/// File đã chia sẵn nhóm "30-60 ngày" thì "trên 30 ngày" tính cả xe đúng 30 ngày; lọc `so_ngay > 30` sẽ lệch với số của file.
+pub fn misses_boundary(sql: &str, question: &str, alias: &str, values: &[String]) -> Option<String> {
+    let question = fold(question);
+    let found: Vec<_> = LIMIT.captures_iter(&question).collect();
+    let [limit] = &found[..] else { return None };
+    limit.get(1)?;
+    let number: f64 = limit[3].replace(',', ".").parse().ok()?;
+    if !values.iter().any(|value| has_words(&fold(value), &limit[4])) {
+        return None;
+    }
+    let right = ranges_beyond(values, number, true)?;
+    let starts = |value: &String| value.trim_start().strip_prefix(&limit[3]).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+    let strict = Regex::new(&format!(r">\s*{}(?:\D|$)", regex::escape(&limit[3]))).ok()?.is_match(sql);
+    (strict && right.iter().any(starts)).then(|| {
+        let right: Vec<_> = right.iter().map(|value| format!("'{value}'")).collect();
+        format!("File đã chia sẵn nhóm, \"{}\" là {alias} IN ({}). Lọc theo cột đó thay cho phép so sánh > {}.", &limit[0], right.join(", "), &limit[3])
+    })
+}
+
+/// "Trên 30 ngày" mà câu SQL lại lấy cả nhóm "<30 ngày", hoặc bỏ sót nhóm ">365 ngày".
+/// `kept`: các nhóm còn lại sau khi lọc; `listed`: các nhóm được ghi ra trong câu SQL.
+pub fn wrong_ranges(question: &str, alias: &str, values: &[String], kept: &[String], listed: &[String]) -> Option<String> {
+    let question = fold(question);
+    let found: Vec<_> = LIMIT.captures_iter(&question).collect();
+    let [limit] = &found[..] else { return None };
+    // Cùng đơn vị thì mới là nói về cột này: "trên 30 triệu" không liên quan tới "30-60 ngày".
+    if !values.iter().any(|value| has_words(&fold(value), &limit[4])) {
+        return None;
+    }
+    let right = ranges_beyond(values, limit[3].replace(',', ".").parse().ok()?, limit.get(1).is_some())?;
+    let extra = kept.iter().any(|value| !right.contains(value));
+    let positive = !listed.is_empty() && kept.iter().all(|value| listed.contains(value));
+    let missed = positive && right.iter().any(|value| !listed.contains(value));
+    (!right.is_empty() && (extra || missed)).then(|| {
+        let right: Vec<_> = right.iter().map(|value| format!("'{value}'")).collect();
+        format!("Câu hỏi nói \"{}\", nên phải lọc {alias} IN ({}), không hơn không kém.", &limit[0], right.join(", "))
+    })
+}
+
+/// Cộng thẳng cột đơn giá mà quên nhân với số lượng: "tổng giá trị nhập" = SUM(so_luong * don_gia).
+pub fn summed_unit_price(sql: &str, question: &str, used: &[&Table]) -> Option<String> {
+    let (sql, question) = (sql.to_lowercase(), fold(question));
+    let asked = ["gia tri", "doanh thu", "tong tien", "thanh tien", "chi phi", "value", "revenue", "amount"];
+    if !asked.iter().any(|word| has_words(&question, word)) {
+        return None;
+    }
+    used.iter().find_map(|table| {
+        let named = |words: &[&str]| table.columns.iter().find(|c| words.iter().any(|word| has_words(&fold(&c.name), word)));
+        let (price, count) = (named(&["don gia", "unit price"])?, named(&["so luong", "sl", "quantity", "qty"])?);
+        let summed = Regex::new(&format!(r#"sum\(\s*(?:\w+\.)?"?{}"?\s*\)"#, regex::escape(&price.alias))).ok()?;
+        summed.is_match(&sql).then(|| {
+            format!("{} là giá của một đơn vị, nên tổng tiền phải là SUM({} * {}).", price.alias, count.alias, price.alias)
+        })
+    })
+}
+
+/// "Doanh thu theo tổ" mà câu SQL chia thêm cả chi nhánh, nhóm xe. `groups`: alias và tên các cột đang chia nhóm.
+pub fn extra_groups(question: &str, groups: &[(String, String)]) -> Option<String> {
+    let question = fold(question);
+    let words: Vec<&str> = question.split(|c: char| !c.is_alphanumeric()).collect();
+    let cues = words.iter().filter(|word| ["theo", "tung", "moi", "by", "per", "each", "va", "and"].contains(word)).count();
+    let (asked, extra): (Vec<_>, Vec<_>) = groups.iter().partition(|(_, name)| has_words(&question, &fold(name)));
+    // Chỉ một cột lạ thì có thể là tên viết tắt ("NV bán hàng") hoặc mã đi kèm tên.
+    (cues > 0 && groups.len() > cues && !asked.is_empty() && extra.len() >= 2).then(|| {
+        let list = |items: &[&(String, String)]| items.iter().map(|(alias, _)| alias.as_str()).collect::<Vec<_>>().join(", ");
+        format!("Câu hỏi chỉ chia theo {}, nên bỏ {} khỏi SELECT và GROUP BY.", list(&asked), list(&extra))
+    })
+}
+
+/// Mọi cột được gọi tên sau "theo", "từng", "mỗi"...: "theo nhóm xe, mỗi chi nhánh một cột" → nhóm xe, chi nhánh.
+fn asked_groups<'a>(question: &str, tables: &[&'a Table]) -> Vec<&'a str> {
+    let question = fold(question);
+    let from = ["theo ", "tung ", "moi ", "by ", "per ", "each "].iter().filter_map(|word| {
+        question.match_indices(word).map(|(at, _)| at).find(|&at| at == 0 || question.as_bytes()[at - 1] == b' ')
+    });
+    let Some(from) = from.min() else { return Vec::new() };
+    // Điều kiện lọc đứng sau cũng có thể nhắc tên cột, vd "theo chi nhánh, chỉ lấy nhóm xe Vision".
+    let asked = &question[from..];
+    let end = [" chi lay", " loc", " co ", " la ", " bang ", " tru ", " only", " where", " trong"].iter().filter_map(|stop| asked.find(stop)).min();
+    let asked = &asked[..end.unwrap_or(asked.len())];
+    let groups = tables.iter().flat_map(|t| &t.columns).filter(|c| c.role() == ColumnRole::Group);
+    let named: Vec<(&str, String)> = groups.map(|c| (c.alias.as_str(), fold(&c.name))).filter(|(_, name)| name.len() >= 4 && has_words(asked, name)).collect();
+    // "theo nhóm xe chính" thì không đòi thêm cột "Nhóm xe".
+    let longest = named.iter().filter(|(_, name)| !named.iter().any(|(_, other)| other != name && has_words(other, name)));
+    longest.map(|(alias, _)| *alias).collect()
+}
+
 /// Hỏi "... theo đại lý" mà AI chỉ đếm ra một con số tổng, không chia nhóm.
 pub fn forgot_grouping(sql: &str, question: &str, rows: usize) -> bool {
     let (sql, question) = (sql.to_lowercase(), fold(question));
@@ -137,6 +259,31 @@ mod tests {
         let all: Vec<_> = db.tables.iter().collect();
         assert_eq!(asked_column("bao nhiêu xe theo đại lý bán", &all), Some("dai_ly_ban"));
         assert_eq!(asked_column("bao nhiêu xe theo màu", &all), None);
+    }
+
+    #[test]
+    fn catches_unit_prices_and_extra_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.csv");
+        std::fs::write(&path, "Nhóm xe,Số lượng,Đơn giá nhập\nSH,2,5\nLead,3,4\n").unwrap();
+        let db = WorkbookDb::load(&path, crate::text::Language::Vi).unwrap();
+        let used: Vec<&Table> = db.tables.iter().collect();
+        let wrong = |sql: &str, question: &str| summed_unit_price(sql, question, &used).is_some();
+        assert!(wrong("SELECT nhom_xe, SUM(t.don_gia_nhap) FROM x t GROUP BY 1", "tổng giá trị xe nhập theo nhóm xe"));
+        assert!(!wrong("SELECT SUM(so_luong * don_gia_nhap) FROM x", "tổng giá trị xe nhập"));
+        assert!(!wrong("SELECT AVG(don_gia_nhap) FROM x", "tổng giá trị xe nhập"));
+
+        let ranges = ["<30 Ngày", "30-60 ngày", "61-90 ngày"].map(String::from);
+        let strict = |sql: &str, question: &str| misses_boundary(sql, question, "hm", &ranges).is_some();
+        assert!(strict("WHERE so_ngay > 30 GROUP BY 1", "xe tồn trên 30 ngày"));
+        assert!(!strict("WHERE so_ngay >= 30", "xe tồn trên 30 ngày") && !strict("WHERE gia > 300", "xe tồn trên 30 ngày"));
+        assert!(!strict("WHERE so_ngay > 60", "xe tồn trên 60 ngày") && !strict("WHERE gia > 30", "giá trên 30 triệu"));
+
+        let groups = |names: &[&str]| names.iter().map(|name| (fold(name).replace(' ', "_"), name.to_string())).collect::<Vec<_>>();
+        let extra = |question: &str, names: &[&str]| extra_groups(question, &groups(names)).is_some();
+        assert!(extra("doanh thu theo tổ của nhân viên", &["Chi nhánh", "Nhóm xe", "Tổ"]));
+        assert!(!extra("doanh thu theo chi nhánh của từng nhân viên", &["Chi nhánh", "NV bán hàng"]));
+        assert!(!extra("tổng hợp bán xe", &["Chi nhánh", "Nhóm xe"]));
     }
 
     #[test]

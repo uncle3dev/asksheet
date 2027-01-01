@@ -23,7 +23,7 @@ onMounted(() => {
 <template>
   <div class="flex h-full flex-col">
     <UpdateBanner />
-    <div class="min-h-0 flex-1">
+    <div class="min-h-0 flex-1 overflow-y-auto">
       <ChatView v-if="modelInstalled" />
       <SetupScreen v-else-if="modelInstalled === false" />
     </div>
