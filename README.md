@@ -40,7 +40,9 @@ The installers are not signed with a paid certificate, so Windows warns you the 
 
 ### Updates
 
-Download the new version from the [Releases page](https://github.com/uncle3dev/asksheet/releases/latest) and install it over the old one. Your chats and the AI model are kept.
+The app checks this repository's releases when it starts and every six hours. When there is a new version, click **Update**: the app downloads it, verifies its signature, installs it and reopens. Your chats and the AI model are kept. You can also check under **Settings**. The check sends nothing about you or your files.
+
+Version 0.1.6 and earlier cannot update themselves, so install a newer version over them once from the [Releases page](https://github.com/uncle3dev/asksheet/releases/latest).
 
 ### Computers without internet access
 
@@ -134,11 +136,9 @@ The release notes list every commit since the previous release, so write commit 
 
 ### In-app updates
 
-The app can find, download and install new versions by itself, but this is off until a signing key is set up: `plugins.updater.pubkey` is empty.
-
 The app only installs updates signed with the private key that matches `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`. The release job needs that key as the repository secret `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if it has a password); without it, the installers are still released but without the update files.
 
-To turn it on, create a key pair, put the public key in `pubkey` and add the secret. In a fork, also replace `endpoints`. Versions released before that have to be updated by hand once.
+To publish from a fork, create your own key pair, put the public key in `pubkey`, replace `endpoints` and add the secret:
 
 ```bash
 npm run tauri signer generate -- -w ~/.tauri/asksheet.key
