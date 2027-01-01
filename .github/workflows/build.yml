@@ -128,8 +128,9 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           # Chưa có khoá thì vẫn phát hành bộ cài, chỉ là app không tự cập nhật được.
-          if [[ -z $TAURI_SIGNING_PRIVATE_KEY ]]; then
-            echo "::warning::Chưa có secret TAURI_SIGNING_PRIVATE_KEY: bản này không có phần tự cập nhật"
+          pubkey=$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)
+          if [[ -z $TAURI_SIGNING_PRIVATE_KEY || -z $pubkey ]]; then
+            echo "::warning::Chưa có secret TAURI_SIGNING_PRIVATE_KEY hoặc pubkey: bản này không có phần tự cập nhật"
           else
             bash scripts/update-manifest.sh dist > latest.json
           fi

@@ -11,13 +11,20 @@ use crate::{
 /// Tên hiển thị tiếng Việt, tiếng Anh, phép tính tạo ra được chỉ tiêu đó từ cột khác, và các từ cùng nghĩa.
 /// Vd lợi nhuận = thu - chi, thuế = doanh thu * 10%; còn chi phí thì không suy ra được từ doanh thu.
 const CONCEPTS: [(&str, &str, &str, &[&str]); 7] = [
-    ("lợi nhuận", "profit", "-", &["loi nhuan", "lai gop", "lai rong", "tien lai", "profit", "margin", "earnings"]),
+    (PROFIT, "profit", "-", &["loi nhuan", "lai gop", "lai rong", "tien lai", "profit", "margin", "earnings"]),
     ("chi phí", "cost", "", &["chi phi", "gia von", "phi", "cost", "costs", "expense", "expenses", "cogs"]),
     ("thuế", "tax", "*", &["thue", "vat", "tax", "taxes"]),
     ("chiết khấu", "discount", "*-", &["chiet khau", "giam gia", "khuyen mai", "discount", "discounts"]),
     ("công nợ", "debt", "-", &["cong no", "con no", "phai thu", "debt", "receivable", "receivables"]),
     ("tồn kho", "stock", "-", &["ton kho", "ton cuoi", "ton dau", "ton", "stock", "inventory"]),
     ("lương", "salary", "", &["tien luong", "luong thang", "salary", "salaries", "wage", "wages"]),
+];
+
+const PROFIT: &str = "lợi nhuận";
+/// Tên cột có thể đem trừ khỏi doanh thu để ra lợi nhuận. Không có "chi" đứng một mình vì trùng "Chi nhánh".
+const SPENDING: [&str; 17] = [
+    "chi phi", "phi", "gia von", "von", "gia nhap", "tien nhap", "gia mua", "tong chi", "tien chi", "khoan chi", "da chi",
+    "cost", "costs", "expense", "expenses", "cogs", "spending",
 ];
 
 /// Thứ mà câu SQL tự nhận là có, trong khi không cột nào trong file nói tới.
@@ -27,11 +34,19 @@ pub fn missing_concept(sql: &str, question: &str, tables: &[&Table], language: L
     }
     let titles: Vec<String> =
         tables.iter().flat_map(|t| t.columns.iter().map(|c| &c.name).chain([&t.name])).map(|name| fold(name)).collect();
+    // Giá bán trừ tiền vay không phải lợi nhuận: phải có cột chi phí hay giá vốn trong câu SQL.
+    let sql_words: Vec<&str> = sql.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+    let spends = tables.iter().flat_map(|t| &t.columns).any(|column| {
+        let name = fold(&column.name);
+        let spending = name == "chi" || SPENDING.iter().any(|word| has_words(&name, word));
+        spending && sql_words.iter().any(|word| word.eq_ignore_ascii_case(&column.alias))
+    });
     titled_expressions(sql).into_iter().find_map(|(expression, title)| {
         let title = fold(&title);
         let expression = expression.to_lowercase().replace("count(*)", "");
-        let (vi, en, ..) = CONCEPTS.iter().find(|(_, _, operators, words)| {
-            !expression.contains(|c| operators.contains(c))
+        let (vi, en, ..) = CONCEPTS.iter().find(|(name, _, operators, words)| {
+            let calculated = expression.contains(|c| operators.contains(c)) && (*name != PROFIT || spends);
+            !calculated
                 && words.iter().any(|word| has_words(&title, word))
                 && !words.iter().any(|word| titles.iter().any(|name| has_words(name, word)))
         })?;
@@ -152,6 +167,17 @@ mod tests {
         assert!(missing_concept(product, "chi phí = số lượng * đơn giá", &[], Language::Vi).is_none());
         let ratio = r#"SELECT SUM(doanh_thu) AS "Total Revenue", SUM(doanh_thu) / COUNT(DISTINCT khach_hang) AS "Profit per Employee" FROM t"#;
         assert_eq!(check(headers, ratio), Some("lợi nhuận"));
+    }
+
+    #[test]
+    fn profit_needs_a_cost_column() {
+        let loan = r#"SELECT chi_nhanh, SUM(gia_ban - tien_vay) AS "Tổng lợi nhuận" FROM t GROUP BY 1"#;
+        assert_eq!(check("Chi nhánh,Giá bán,Tiền vay", loan), Some("lợi nhuận"));
+        // Có cột giá vốn mà không dùng tới thì vẫn sai.
+        assert_eq!(check("Chi nhánh,Giá bán,Tiền vay,Giá vốn", loan), Some("lợi nhuận"));
+        assert!(missing_concept(loan, "lợi nhuận = giá bán - tiền vay", &[], Language::Vi).is_none());
+        let steps = r#"WITH x AS (SELECT SUM(thu) AS a, SUM(chi) AS b FROM t) SELECT a - b AS "Lợi nhuận" FROM x"#;
+        assert_eq!(check("Thu,Chi", steps), None);
     }
 
     #[test]
