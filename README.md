@@ -58,7 +58,11 @@ The AI uses your graphics card (GPU) when it can, including the one built into I
 
 **Settings → AI model** shows what the AI runs on. **Measure speed** tests it, and **Copy report** copies the details for a bug report: the app version, your hardware, the speed and any AI error. The report contains no questions or data from your files.
 
-The first question about a file takes the longest. The AI remembers what it read, so the next ones start sooner.
+The AI starts reading the structure of a file (sheet names, column names and a few sample rows) as soon as you add it, while you type. It remembers what it read, so the next questions start sooner too.
+
+### Changing the file
+
+Each chat answers from the file you added, until you choose another one: click the file name in the message box, or drop a new file into the window. To ask about a result, choose the Excel file the app created.
 
 ### Type of result
 

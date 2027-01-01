@@ -18,7 +18,7 @@ import TechnicalDetail from './TechnicalDetail.vue'
 
 const { turns, busy, init, ask } = useChat()
 const { current, init: loadChats } = useChats()
-const { original, active, importFile } = useFileContext()
+const { file, importFile } = useFileContext()
 const { engine, restart } = useSidecarStatus()
 const { askPermission } = useNotify()
 const { show } = useToast()
@@ -46,9 +46,9 @@ async function attach() {
 
 function send() {
   const question = draft.value.trim()
-  if (!question || busy.value || !original.value) return
+  if (!question || busy.value || !file.value) return
   draft.value = ''
-  void ask(question, active.value)
+  void ask(question)
 }
 
 function useExample(example: string) {
@@ -163,7 +163,7 @@ onUnmounted(() => stopDragging())
               <p class="leading-relaxed text-muted">{{ t.empty.intro }}</p>
             </div>
             <button
-              v-if="!original"
+              v-if="!file"
               class="flex w-full items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed border-line py-10 font-medium hover:border-brand hover:bg-brand-soft"
               @click="attach"
             >

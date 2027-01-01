@@ -76,10 +76,7 @@ export const vi = {
     filterName: 'File Excel, CSV',
     attach: 'Chọn file Excel',
     reading: 'Đang đọc file…',
-    original: 'File gốc',
-    latest: 'Kết quả mới nhất',
-    pin: 'Ghim: luôn dùng file này',
-    unpin: 'Đang ghim. Bấm để bỏ ghim',
+    change: 'Bấm để đổi sang file khác',
     summary: (sheets: number, rows: string) => `${sheets} Sheet, ${rows} dòng`,
     onlyFirst: 'Mỗi lần chỉ xử lý một file, đã lấy file đầu tiên.',
   },
@@ -100,13 +97,6 @@ export const vi = {
       answer: 'Phân tích ngay trong chat, không tạo file Excel',
       file: 'Phân tích trong chat và tạo luôn file Excel',
     },
-  },
-
-  picker: {
-    title: 'Bạn muốn xử lý trên file nào?',
-    original: 'File import ban đầu',
-    latest: 'File kết quả mới nhất',
-    pinTip: 'Để lần sau không hỏi lại, bấm ghim một file ở ô nhập bên dưới.',
   },
 
   settings: {

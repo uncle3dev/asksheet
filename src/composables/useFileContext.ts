@@ -1,23 +1,17 @@
 import { computed, ref } from 'vue'
 import { errorText } from '../i18n'
 import { api, toAppError } from '../lib/api'
-import { useChats, type Source } from './useChats'
+import { useChats } from './useChats'
 import { useToast } from './useToast'
 
 const importing = ref(false)
 
-/** File gốc, kết quả mới nhất và lựa chọn ghim của đoạn chat đang mở. */
+/** File mà đoạn chat đang mở dùng để trả lời. */
 export function useFileContext() {
   const { current, save } = useChats()
   const { show } = useToast()
 
-  const original = computed(() => current.value.original)
-  const latest = computed(() => current.value.latest)
-  const pinned = computed(() => current.value.pinned)
-  const fileOf = (source: Source) => current.value[source]
-
-  /** null khi chưa có file, hoặc có hai file mà chưa ghim: phải hỏi người dùng. */
-  const active = computed(() => (pinned.value ? fileOf(pinned.value) : latest.value ? null : original.value))
+  const file = computed(() => current.value.file)
 
   /** Chỉ gửi đường dẫn cho Rust; không đọc hay sao chép nội dung file ở giao diện. */
   async function importFile(path: string): Promise<boolean> {
@@ -25,8 +19,7 @@ export function useFileContext() {
     const chat = current.value
     importing.value = true
     try {
-      const file = await api.inspectFile(path)
-      Object.assign(chat, { original: file, latest: null, pinned: null })
+      chat.file = await api.inspectFile(path)
       await save(chat)
       return true
     } catch (error) {
@@ -37,11 +30,5 @@ export function useFileContext() {
     }
   }
 
-  function togglePin(source: Source) {
-    const chat = current.value
-    chat.pinned = chat.pinned === source ? null : source
-    void save(chat)
-  }
-
-  return { original, latest, pinned, importing, active, importFile, togglePin, fileOf }
+  return { file, importing, importFile }
 }

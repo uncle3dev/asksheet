@@ -5,7 +5,7 @@ const paths = {
   clip: 'm20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4L14.5 7',
   send: 'M12 20V5M5 12l7-7 7 7',
   stop: 'M7 7h10v10H7z',
-  pin: 'M9 3h6l-1 7 4 4H6l4-4zM12 14v7',
+  swap: 'M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4',
   check: 'm5 12 5 5 9-10',
   folder: 'M3 6h6l2 3h10v11H3z',
   open: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6',

@@ -70,7 +70,7 @@ function askRemove(chat: Chat) {
               @click="select(chat)"
             >
               <span class="block truncate">{{ titleOf(chat) || t.sidebar.untitled }}</span>
-              <span v-if="chat.original" class="block truncate text-xs text-muted">{{ chat.original.name }}</span>
+              <span v-if="chat.file" class="block truncate text-xs text-muted">{{ chat.file.name }}</span>
             </button>
             <span
               v-if="isRunning(chat)"

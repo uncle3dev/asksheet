@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { useChat } from '../composables/useChat'
 import type { Turn } from '../composables/useChats'
-import { useFileContext } from '../composables/useFileContext'
 import { useToast } from '../composables/useToast'
 import { errorText, t } from '../i18n'
 import { api, toAppError } from '../lib/api'
@@ -13,13 +12,7 @@ import TechnicalDetail from './TechnicalDetail.vue'
 
 defineProps<{ turn: Turn }>()
 const { show } = useToast()
-const { busy, choose, exportFile } = useChat()
-const { fileOf } = useFileContext()
-
-const sources = [
-  { source: 'original', label: t.picker.original },
-  { source: 'latest', label: t.picker.latest },
-] as const
+const { busy, exportFile } = useChat()
 
 async function run(action: (path: string) => Promise<void>, path: string) {
   try {
@@ -41,27 +34,7 @@ async function run(action: (path: string) => Promise<void>, path: string) {
       </p>
     </div>
 
-    <div v-if="turn.status === 'choosing'" class="space-y-3">
-      <p>{{ t.picker.title }}</p>
-      <div class="flex flex-wrap gap-2">
-        <button
-          v-for="option in sources"
-          :key="option.source"
-          class="flex max-w-full min-w-0 flex-1 basis-64 items-center gap-3 rounded-xl border border-line bg-surface p-3 text-left hover:border-brand hover:bg-brand-soft disabled:opacity-50"
-          :disabled="busy"
-          @click="choose(turn, option.source)"
-        >
-          <Icon name="sheet" class="size-5 text-brand" />
-          <span class="min-w-0">
-            <span class="block font-medium">{{ option.label }}</span>
-            <span class="block truncate text-sm text-muted">{{ fileOf(option.source)?.name }}</span>
-          </span>
-        </button>
-      </div>
-      <p class="text-sm text-muted">{{ t.picker.pinTip }}</p>
-    </div>
-
-    <ProgressSteps v-else-if="turn.status === 'running'" :step="turn.step" :analyzing="turn.analyzing" />
+    <ProgressSteps v-if="turn.status === 'running'" :step="turn.step" :analyzing="turn.analyzing" />
 
     <p v-else-if="turn.status === 'cancelled'" class="text-muted">{{ t.result.cancelled }}</p>
 

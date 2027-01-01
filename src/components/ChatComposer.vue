@@ -4,16 +4,16 @@ import { useChat } from '../composables/useChat'
 import { useFileContext } from '../composables/useFileContext'
 import { t } from '../i18n'
 import ComposerOptions from './ComposerOptions.vue'
-import FileChips from './FileChips.vue'
+import FileChip from './FileChip.vue'
 import Icon from './Icon.vue'
 
 const text = defineModel<string>({ required: true })
 const emit = defineEmits<{ send: []; attach: [] }>()
 
 const { running, busy, stop } = useChat()
-const { original, importing } = useFileContext()
+const { file, importing } = useFileContext()
 const input = useTemplateRef('input')
-const canSend = computed(() => Boolean(text.value.trim() && original.value && !busy.value && !importing.value))
+const canSend = computed(() => Boolean(text.value.trim() && file.value && !busy.value && !importing.value))
 
 function onEnter(event: KeyboardEvent) {
   // Bộ gõ tiếng Việt (Telex/VNI) dùng Enter để chốt chữ: không gửi nhầm lúc đang gõ.
@@ -34,7 +34,7 @@ defineExpose({ focus: () => input.value?.focus() })
 
 <template>
   <div class="rounded-2xl border border-line bg-surface shadow-sm focus-within:border-brand">
-    <FileChips />
+    <FileChip @change="emit('attach')" />
     <div class="flex items-end gap-1 p-2">
       <button
         class="grid size-9 shrink-0 place-items-center rounded-lg text-muted hover:bg-sunken hover:text-ink"
@@ -49,7 +49,7 @@ defineExpose({ focus: () => input.value?.focus() })
         v-model="text"
         rows="1"
         class="max-h-50 flex-1 resize-none bg-transparent px-1 py-1.5 leading-normal outline-none select-text placeholder:text-muted"
-        :placeholder="original ? t.composer.placeholder : t.composer.placeholderNoFile"
+        :placeholder="file ? t.composer.placeholder : t.composer.placeholderNoFile"
         :aria-label="t.composer.placeholder"
         @keydown.enter="onEnter"
       />

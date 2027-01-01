@@ -74,10 +74,7 @@ export const en: Messages = {
     filterName: 'Excel and CSV files',
     attach: 'Choose an Excel file',
     reading: 'Reading file…',
-    original: 'Original file',
-    latest: 'Latest result',
-    pin: 'Pin: always use this file',
-    unpin: 'Pinned. Click to unpin',
+    change: 'Click to use a different file',
     summary: (sheets, rows) => `${sheets} ${sheets === 1 ? 'sheet' : 'sheets'}, ${rows} rows`,
     onlyFirst: 'Only one file can be used at a time. The first one was opened.',
   },
@@ -98,13 +95,6 @@ export const en: Messages = {
       answer: 'Analysis in the chat, no Excel file',
       file: 'Analysis in the chat and an Excel file',
     },
-  },
-
-  picker: {
-    title: 'Which file should be used?',
-    original: 'The original file',
-    latest: 'The latest result file',
-    pinTip: 'To stop being asked, pin a file in the message box below.',
   },
 
   settings: {

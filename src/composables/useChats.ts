@@ -3,15 +3,13 @@ import { errorText } from '../i18n'
 import { api, toAppError, type AppError, type FileInfo, type QueryResult, type Step } from '../lib/api'
 import { useToast } from './useToast'
 
-export type Source = 'original' | 'latest'
-
 export interface Turn {
   id: string
   question: string
-  /** null khi còn chờ người dùng chọn file. */
+  /** File đang dùng lúc hỏi; đổi file của đoạn chat thì câu cũ vẫn ghi đúng file của nó. */
   file: FileInfo | null
   /** interrupted: app bị đóng khi đang chạy dở. */
-  status: 'choosing' | 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
+  status: 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted'
   step: Step
   /** Đang theo luồng phân tích thay vì sinh một câu SQL. */
   analyzing?: boolean
@@ -21,13 +19,11 @@ export interface Turn {
   error?: AppError
 }
 
-/** Mỗi đoạn chat giữ riêng file gốc, kết quả mới nhất và lựa chọn ghim của nó. */
+/** Mỗi đoạn chat hỏi trên một file, chỉ đổi khi người dùng tự chọn file khác. */
 export interface Chat {
   id: string
   updatedAt: number
-  original: FileInfo | null
-  latest: FileInfo | null
-  pinned: Source | null
+  file: FileInfo | null
   turns: Turn[]
 }
 
@@ -35,17 +31,31 @@ const blank = (): Chat =>
   reactive({
     id: crypto.randomUUID(),
     updatedAt: Date.now(),
-    original: null,
-    latest: null,
-    pinned: null,
+    file: null,
     turns: [],
   })
+
+/** Đoạn chat lưu từ bản 0.1.9 trở về trước: có file gốc, kết quả mới nhất và lựa chọn ghim. */
+interface SavedChat extends Omit<Chat, 'turns'> {
+  original?: FileInfo | null
+  latest?: FileInfo | null
+  pinned?: 'original' | 'latest' | null
+  turns: (Omit<Turn, 'status'> & { status: Turn['status'] | 'choosing' })[]
+}
+
+function restore({ original, latest, pinned, ...chat }: SavedChat): Chat {
+  const turns = chat.turns.map((turn): Turn => {
+    const unfinished = turn.status === 'running' || turn.status === 'choosing'
+    return { ...turn, status: unfinished ? 'interrupted' : (turn.status as Turn['status']), exporting: false }
+  })
+  return { ...chat, file: chat.file ?? (pinned === 'latest' ? latest : null) ?? original ?? null, turns }
+}
 
 /** Chỉ gồm các đoạn chat đã có nội dung; đoạn đang trống chưa vào danh sách. */
 const chats = ref<Chat[]>([])
 const current = shallowRef<Chat>(blank())
 
-export const titleOf = (chat: Chat) => chat.turns[0]?.question ?? chat.original?.name ?? ''
+export const titleOf = (chat: Chat) => chat.turns[0]?.question ?? chat.file?.name ?? ''
 
 export function useChats() {
   const { show } = useToast()
@@ -55,12 +65,7 @@ export function useChats() {
 
   async function init() {
     try {
-      const saved = await api.loadChats()
-      for (const turn of saved.flatMap((chat) => chat.turns)) {
-        if (turn.status === 'running') turn.status = 'interrupted'
-        turn.exporting = false
-      }
-      chats.value = saved
+      chats.value = (await api.loadChats()).map(restore)
     } catch (error) {
       fail(error)
     }
@@ -78,7 +83,7 @@ export function useChats() {
   }
 
   function startNew() {
-    if (current.value.original || current.value.turns.length > 0) current.value = blank()
+    if (current.value.file || current.value.turns.length > 0) current.value = blank()
   }
 
   function open(chat: Chat) {
