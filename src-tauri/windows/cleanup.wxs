@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Bản cài .msi: gỡ app thì xoá luôn model, bộ nhớ đệm, lịch sử chat, cài đặt và khoá API. Cập nhật thì giữ nguyên. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="TARGETDIR">
+      <!-- Chỉ để Tauri kéo Fragment này vào bộ cài. -->
+      <Component Id="CleanupMarker" Guid="6E0B6C1B-0F0C-4B0E-9C39-5D1E2B7B4A11">
+        <RegistryValue Root="HKLM" Key="Software\AskSheet" Name="Cleanup" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <CustomAction
+      Id="RemoveUserData"
+      Directory="TARGETDIR"
+      Execute="immediate"
+      Impersonate="yes"
+      Return="ignore"
+      ExeCommand="cmd.exe /c rd /s /q &quot;[LocalAppDataFolder]com.asksheet.desktop&quot; &amp; rd /s /q &quot;[AppDataFolder]com.asksheet.desktop&quot; &amp; cmdkey /delete:AskSheet-API-key" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveUserData" After="InstallFinalize">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

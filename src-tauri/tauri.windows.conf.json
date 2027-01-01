@@ -5,7 +5,8 @@
     "resources": { "binaries/windows/*.dll": "./" },
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },
-      "nsis": { "installMode": "currentUser", "languages": ["Vietnamese"] }
+      "nsis": { "installMode": "currentUser", "languages": ["Vietnamese"], "installerHooks": "windows/hooks.nsh" },
+      "wix": { "fragmentPaths": ["windows/cleanup.wxs"], "componentRefs": ["CleanupMarker"] }
     }
   }
 }
