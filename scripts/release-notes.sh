@@ -12,7 +12,9 @@ previous=$(git describe --tags --abbrev=0 --match 'v*' "$commit^" 2> /dev/null |
 if [[ -n $previous ]]; then
   echo "## What's changed since $previous"
   echo
-  git log --no-merges --format='%s (%h)' "$previous..$commit" | sed -E 's/ *\[(skip ci|ci skip)\]//; s/^/- /'
+  # Tiêu đề commit, kèm các gạch đầu dòng trong phần mô tả.
+  git log --no-merges --format='%x01%s (%h)%n%b' "$previous..$commit" \
+    | sed -nE 's/ *\[(skip ci|ci skip)\]//; s/^- /  - /p; s/^\x01/- /p'
   if [[ -n ${GH_REPO:-} && -n ${TAG:-} ]]; then
     echo
     echo "[Compare the code](https://github.com/$GH_REPO/compare/$previous...$TAG)"
