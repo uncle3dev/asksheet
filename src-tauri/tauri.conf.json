@@ -42,7 +42,7 @@
   "plugins": {
     "updater": {
       "endpoints": ["https://github.com/uncle3dev/asksheet/releases/latest/download/latest.json"],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY0MkNBNTRERDg1Q0Y3MUYKUldRZjkxellUYVVzWk96bjBUbXozT3JqL2x0WWRGaGpISzJITjBYU01kT3pWVEE0RjhpY0czdXYK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMyMzczNjhFMUMzQzJGQTgKUldTb0x6d2Nqalkzd2xKMUtNSVJYbUNuQkUvU2tDc2hoNkpjMjFwYUtIZXBHWG8weW5xN082aVcK",
       "requireSignedVersion": true,
       "windows": { "installMode": "passive" }
     }
