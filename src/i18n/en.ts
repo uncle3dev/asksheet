@@ -76,6 +76,15 @@ export const en: Messages = {
     stop: 'Stop',
     busyElsewhere: 'Working in another chat',
     hint: 'Enter to send, Shift + Enter for a new line',
+    thinkingOn: 'Thinking: on',
+    thinkingOff: 'Thinking: off',
+    mode: 'Type of result',
+    modes: { auto: 'Automatic', answer: 'Analysis only', file: 'Analysis + file' },
+    modeHints: {
+      auto: 'The AI chooses based on your question',
+      answer: 'Analysis in the chat, no Excel file',
+      file: 'Analysis in the chat and an Excel file',
+    },
   },
 
   picker: {
@@ -114,7 +123,7 @@ export const en: Messages = {
     repairing: 'The SQL was not right, the AI is fixing it…',
     querying: 'Running DuckDB & filtering data…',
     calculating: 'Calculating summary tables…',
-    commenting: 'The AI is writing comments…',
+    commenting: 'The AI is reading the result & writing the answer…',
     exporting: 'Creating the new Excel file…',
     waitingEngine: 'The AI is starting. Your request will run as soon as it is ready.',
   },
@@ -124,9 +133,14 @@ export const en: Messages = {
     analyzed: (sheet) => `Analysis of sheet "${sheet}"`,
     aiNote: 'The figures are calculated by the app directly from your file. The comments are written by AI, so review them before use.',
     empty: 'No rows match your request, so no new file was created. Try rephrasing it or loosening the filter.',
+    answerNote: 'The app calculated the table directly from your file. The AI wrote the text, so check it against the table.',
+    exportFile: 'Export to Excel',
+    exporting: 'Exporting…',
+    sources: (sheets) => `From ${sheets.length === 1 ? 'sheet' : 'sheets'} ${sheets.map((name) => `"${name}"`).join(', ')}.`,
     trimmed: (sheets) =>
       `The total row at the end of ${sheets.length === 1 ? 'sheet' : 'sheets'} ${sheets.map((name) => `"${name}"`).join(', ')} was left out so it is not counted twice.`,
     repaired: 'The AI corrected its SQL once.',
+    previewNoFile: (shown, total) => `Showing ${shown} of ${total} rows. Click "Export to Excel" to get all of them.`,
     preview: (shown, total) => `Showing ${shown} of ${total} rows. The Excel file has all of them.`,
     open: 'Open file',
     reveal: 'Open folder',
@@ -140,6 +154,7 @@ export const en: Messages = {
     doneTitle: 'Finished',
     doneBody: (file) => `Created file ${file}`,
     emptyBody: 'No rows match your request.',
+    answered: 'Your answer is ready.',
     errorTitle: 'Could not finish',
     modelReady: 'The AI model is downloaded. You can start using AskSheet.',
   },
@@ -166,7 +181,7 @@ export const enErrors: ErrorTexts = {
   engine_failed: 'The AI could not start. Click "Restart", or close other apps to free up memory.',
   engine_stopped: 'The AI is not running. Click "Restart" at the top.',
   llm_failed: 'The AI could not answer this request. Please try again.',
-  prompt_too_long: 'The file has too many columns or sheets for the AI to read. Try moving some sheets to a separate file.',
+  prompt_too_long: 'The sheet needed has too many columns for the AI to read. Try removing the columns you do not need.',
   cannot_answer: ({ reason }) =>
     `The AI found no matching data in the file${reason ? `: ${reason.replace(/\.$/, '')}` : ''}. Try naming the column and the figure you need.`,
   sql_column: ({ name }) =>

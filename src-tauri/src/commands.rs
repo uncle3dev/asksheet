@@ -13,12 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     db::{Cell, OutputColumn, WorkbookDb},
+    delivery::Mode,
     engine::{Engine, Status},
     error::{AppError, Result},
     history::{self, History},
     llm::Previous,
     model::{self, ModelStore},
-    pipeline::{self, blocking, Step},
+    pipeline::{self, blocking, Request, Step},
     text::Language,
 };
 
@@ -74,6 +75,8 @@ pub struct QueryResult {
     tables: Vec<TablePreview>,
     /// Sheet đã bị bỏ dòng tổng cộng trước khi tính.
     trimmed_sheets: Vec<String>,
+    /// Sheet đã lấy số liệu; để trống khi file chỉ có một Sheet.
+    source_sheets: Vec<String>,
     file: Option<FileInfo>,
 }
 
@@ -94,18 +97,18 @@ struct TaskProgress {
     step: Step,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Chỉ cho một việc chạy tại một thời điểm; tự nhả khi xong hoặc lỗi.
-struct Slot<'a> {
+pub struct Slot<'a> {
     slot: &'a Mutex<Option<CancellationToken>>,
     token: CancellationToken,
 }
 
 impl<'a> Slot<'a> {
-    fn take(slot: &'a Mutex<Option<CancellationToken>>) -> Result<Self> {
+    pub fn take(slot: &'a Mutex<Option<CancellationToken>>) -> Result<Self> {
         let mut current = lock(slot);
         if current.is_some() {
             return Err(AppError::new("busy"));
@@ -253,6 +256,7 @@ pub async fn run_query(
     path: PathBuf,
     question: String,
     previous: Vec<Previous>,
+    mode: Mode,
 ) -> Result<QueryResult> {
     let slot = Slot::take(&state.task)?;
     let progress = |step| {
@@ -265,12 +269,17 @@ pub async fn run_query(
         endpoint = state.engine.endpoint() => endpoint?,
     };
     endpoint.thinking = *lock(&state.thinking);
+    let request = Request { question: &question, previous: &previous, mode };
     let answer =
-        pipeline::run(workbook.clone(), &question, &previous, &endpoint, &state.output_dir, &slot.token, progress).await?;
+        pipeline::run(workbook.clone(), request, &endpoint, &state.output_dir, &slot.token, progress).await?;
 
     let file = match answer.file {
         Some(path) => Some(state.describe(&*state.workbook(path).await?)),
         None => None,
+    };
+    let source_sheets = match workbook.tables.len() {
+        0 | 1 => Vec::new(),
+        _ => workbook.used_tables(&answer.sql).iter().map(|table| table.name.clone()).collect(),
     };
     let tables = answer.tables.into_iter().map(|table| {
         let row_count = table.output.rows.len();
@@ -280,6 +289,7 @@ pub async fn run_query(
     });
     Ok(QueryResult {
         trimmed_sheets: workbook.trimmed_sheets(&answer.sql),
+        source_sheets,
         sql: answer.sql,
         repaired: answer.repaired,
         analyzed_sheet: answer.analyzed_sheet,
@@ -287,6 +297,22 @@ pub async fn run_query(
         tables: tables.collect(),
         file,
     })
+}
+
+/// Tạo file Excel cho một câu đã trả lời trong chat.
+#[tauri::command]
+pub async fn export_answer(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    question: String,
+    sql: String,
+    comments: Vec<String>,
+    analyzed: bool,
+) -> Result<FileInfo> {
+    let _slot = Slot::take(&state.task)?;
+    let workbook = state.workbook(path).await?;
+    let file = pipeline::export_answer(workbook, question, sql, comments, analyzed, &state.output_dir).await?;
+    Ok(state.describe(&*state.workbook(file).await?))
 }
 
 #[tauri::command]

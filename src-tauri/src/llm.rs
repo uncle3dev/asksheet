@@ -191,6 +191,24 @@ pub fn question_messages(
     vec![Message { role: "system", content: system_prompt(language) }, Message { role: "user", content }]
 }
 
+const PICK_PROMPT: &str = "Bạn chọn Sheet trong file Excel để trả lời yêu cầu của người dùng. \
+Người dùng hỏi bằng tiếng Việt (có thể không dấu hoặc viết tắt) hoặc tiếng Anh.
+
+Mỗi dòng trong danh mục có dạng: số thứ tự. tên Sheet (số dòng): các cột.
+Trả về DUY NHẤT số thứ tự của Sheet cần dùng, Sheet quan trọng nhất trước, tối đa 3 số, cách nhau bằng dấu phẩy. Không giải thích.
+
+Quy tắc:
+- Chọn Sheet có đủ các cột cần để lọc, chia nhóm và tính theo yêu cầu.
+- Nhiều Sheet cùng phù hợp thì ưu tiên Sheet dữ liệu gốc có nhiều dòng, không phải Sheet báo cáo đã tổng hợp sẵn.
+- Yêu cầu mới nói tiếp yêu cầu trước thì chọn Sheet phù hợp với cả hai.";
+
+/// Hỏi AI cần những Sheet nào, khi file có quá nhiều Sheet để gửi hết cấu trúc.
+pub fn pick_messages(catalog: &str, question: &str, previous: &[Previous]) -> Vec<Message> {
+    let before = previous.last().map(|p| format!("Yêu cầu trước: {}\n", p.question)).unwrap_or_default();
+    let content = format!("Danh mục Sheet:\n{catalog}\n{before}Yêu cầu mới: {question}");
+    vec![Message { role: "system", content: PICK_PROMPT.into() }, Message { role: "user", content }]
+}
+
 const COMMENT_PROMPT: &str = r#"Bạn là chuyên viên phân tích dữ liệu, viết cho người quản lý không rành kỹ thuật. Dựa vào số liệu được cung cấp, viết 4 đến 6 nhận xét bằng tiếng Việt tự nhiên.
 
 Quy tắc:
@@ -224,11 +242,67 @@ pub fn comment_messages(numbers: &str, question: &str, has_blanks: bool, languag
     vec![Message { role: "system", content: system.into() }, Message { role: "user", content }]
 }
 
+const ANSWER_PROMPT: &str = r#"Bạn trả lời câu hỏi về số liệu cho người dùng không rành kỹ thuật, bằng tiếng Việt tự nhiên. App đã tính sẵn bảng kết quả từ file của họ.
+
+Quy tắc:
+- Câu đầu tiên trả lời thẳng câu hỏi. Bảng chỉ có một dòng thì dừng ở đó. Bảng có nhiều dòng thì thêm 1 đến 3 nhận xét đáng chú ý (ai dẫn đầu, ai thấp, chênh lệch, điểm bất thường).
+- Mỗi câu viết trên một dòng riêng, tối đa 4 dòng. Không tiêu đề, không lời chào, không markdown.
+- Chỉ dùng các con số có trong bảng, chép nguyên định dạng. Không tự cộng, trừ, chia hay làm tròn.
+- Không đoán nguyên nhân khi bảng không cho biết. Không nhắc tới SQL."#;
+
+const ANSWER_PROMPT_EN: &str = r#"You answer questions about data for someone who is not technical, in plain, natural English. The app has already calculated the result table from their file.
+
+Rules:
+- Write in English even if the question or the column names are in Vietnamese. Keep names from the data exactly as they are.
+- The first sentence answers the question directly. If the table has only one row, stop there. If it has several rows, add 1 to 3 comments worth knowing (who leads, who is behind, gaps, anything unusual).
+- Put each sentence on its own line, 4 lines at most. No heading, greeting or markdown.
+- Use only figures in the table and copy their format exactly. Do not add, subtract, divide or round.
+- Do not guess causes the table does not show. Do not mention SQL."#;
+
+/// Dòng AI trả về thay cho câu trả lời khi người dùng cần một bảng để dùng tiếp.
+pub const WANTS_FILE: &str = "TAO_FILE";
+
+const CHOOSE_PROMPT: &str = r#"
+
+Trước khi trả lời, xem người dùng cần gì:
+- Muốn biết hoặc nghe nhận xét (bao nhiêu, ai, cái nào, cao nhất, so sánh, tổng theo nhóm, tình hình ra sao): trả lời theo các quy tắc trên.
+- Muốn có bảng dữ liệu để dùng tiếp (lọc ra, liệt kê danh sách, xoá dòng, thêm cột, gộp, đối chiếu, VLOOKUP): chỉ trả về đúng một từ TAO_FILE."#;
+
+const CHOOSE_PROMPT_EN: &str = r#"
+
+Before answering, decide what the user needs:
+- They want to know something or hear comments (how many, who, which, highest, compare, totals by group, how things are going): answer following the rules above.
+- They want a table of data to keep working with (filter, list records, remove rows, add a column, merge, reconcile, VLOOKUP): return exactly one word, TAO_FILE."#;
+
+/// Nhờ AI đọc bảng kết quả rồi trả lời thành lời. `may_choose_file`: cho AI chọn tạo file thay vì trả lời.
+pub fn answer_messages(table: &str, question: &str, may_choose_file: bool, language: Language) -> Vec<Message> {
+    let content = language.pick(
+        format!("Bảng kết quả:\n{table}\nCâu hỏi: {question}"),
+        format!("Result table:\n{table}\nQuestion: {question}"),
+    );
+    let mut system = language.pick(ANSWER_PROMPT, ANSWER_PROMPT_EN).to_string();
+    if may_choose_file {
+        system += language.pick(CHOOSE_PROMPT, CHOOSE_PROMPT_EN);
+    }
+    vec![Message { role: "system", content: system }, Message { role: "user", content }]
+}
+
 pub fn repair_messages(mut messages: Vec<Message>, sql: &str, error: &str) -> Vec<Message> {
     messages.push(Message { role: "assistant", content: sql.into() });
     messages.push(Message {
         role: "user",
         content: format!("DuckDB báo lỗi:\n{error}\n\nSửa lại và chỉ trả về một câu SELECT đúng."),
+    });
+    messages
+}
+
+/// Nhắc AI một lần khi câu hỏi có vẻ muốn chia nhóm mà kết quả chỉ có một con số.
+pub fn grouping_messages(mut messages: Vec<Message>, sql: &str, column: Option<&str>) -> Vec<Message> {
+    let column = column.map(|name| format!(" Cột nhóm là {name}.")).unwrap_or_default();
+    messages.push(Message { role: "assistant", content: sql.into() });
+    messages.push(Message {
+        role: "user",
+        content: format!("Câu này chỉ ra một con số tổng. Nếu câu hỏi muốn chia theo từng nhóm (\"theo ...\", \"từng ...\", \"mỗi ...\") thì thêm cột nhóm đó và GROUP BY; nếu không thì giữ nguyên.{column} Chỉ trả về một câu SELECT."),
     });
     messages
 }

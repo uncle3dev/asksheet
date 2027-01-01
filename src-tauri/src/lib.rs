@@ -2,6 +2,7 @@ mod analysis;
 mod commands;
 mod csv_file;
 mod db;
+mod delivery;
 mod engine;
 mod error;
 mod excel;
@@ -13,6 +14,7 @@ mod menu;
 mod model;
 mod names;
 mod pipeline;
+mod sheets;
 mod text;
 
 use tauri::{Manager, RunEvent};
@@ -71,6 +73,7 @@ pub fn run() {
             commands::inspect_file,
             commands::run_query,
             commands::cancel_query,
+            commands::export_answer,
             commands::open_file,
             commands::reveal_file,
             commands::load_chats,

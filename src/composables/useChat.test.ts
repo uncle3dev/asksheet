@@ -36,6 +36,7 @@ beforeEach(() => {
     const payload = args as Record<string, unknown>
     if (command === 'inspect_file') return file(String(payload.path).split('/').pop()!)
     if (command === 'run_query') return reply(payload)
+    if (command === 'export_answer') return file('xuat.xlsx')
     if (command === 'load_chats') return Object.values(structuredClone(saved))
     if (command === 'save_chat') return void (saved[String(payload.id)] = JSON.parse(JSON.stringify(payload.chat)))
     if (command === 'delete_chat') return void delete saved[String(payload.id)]
@@ -209,4 +210,39 @@ test('gửi kèm câu trước trên cùng file, bỏ qua câu lỗi, phân tíc
   answer('SQL 4')
   await chat.ask('đoạn chat khác', files.original.value!)
   expect(sent[5]).toEqual([])
+})
+
+test('trả lời trong chat không đổi file mới nhất, bấm xuất thì mới có file', async () => {
+  const { chat, chats, files, toasts } = await setup()
+  await files.importFile('/d/goc.xlsx')
+  const tables = [{ title: null, columns: [], rows: [], rowCount: 3 }]
+  reply = () => ({ ...result(null), comments: ['Hà Nội cao nhất.'], tables })
+  await chat.ask('chi nhánh nào cao nhất', files.active.value)
+  const turn = chat.turns.value[0]!
+  expect(turn.status).toBe('done')
+  expect(toasts.value.at(-1)!.text).toBe('Hà Nội cao nhất.')
+  expect(files.active.value?.name).toBe('goc.xlsx')
+
+  await chat.exportFile(turn)
+  expect(turn.result!.file?.name).toBe('xuat.xlsx')
+  expect(turn.exporting).toBe(false)
+  expect(chats.current.value.latest?.name).toBe('xuat.xlsx')
+  expect(JSON.stringify(saved)).toContain('xuat.xlsx')
+})
+
+test('gửi kèm kiểu kết quả đang chọn và nhớ qua lần mở sau', async () => {
+  const { chat, files } = await setup()
+  const { useAnswerMode } = await import('./useAnswerMode')
+  await files.importFile('/d/goc.xlsx')
+  const modes: unknown[] = []
+  reply = ({ mode }) => (modes.push(mode), result(null))
+  await chat.ask('câu 1', files.active.value)
+  useAnswerMode().mode.value = 'answer'
+  await chat.ask('câu 2', files.active.value)
+  expect(modes).toEqual(['auto', 'answer'])
+
+  vi.resetModules()
+  const again = (await import('./useAnswerMode')).useAnswerMode()
+  expect(again.mode.value).toBe('answer')
+  localStorage.clear()
 })

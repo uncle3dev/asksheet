@@ -16,6 +16,8 @@ export interface Turn {
   /** Đang theo luồng phân tích thay vì sinh một câu SQL. */
   analyzing?: boolean
   result?: QueryResult
+  /** Đang xuất câu trả lời trong chat ra Excel. */
+  exporting?: boolean
   error?: AppError
 }
 
@@ -56,6 +58,7 @@ export function useChats() {
       const saved = await api.loadChats()
       for (const turn of saved.flatMap((chat) => chat.turns)) {
         if (turn.status === 'running') turn.status = 'interrupted'
+        turn.exporting = false
       }
       chats.value = saved
     } catch (error) {

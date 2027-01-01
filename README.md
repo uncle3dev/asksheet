@@ -4,10 +4,12 @@
 
 <h1 align="center">AskSheet</h1>
 
-A desktop app that answers questions about your Excel and CSV files in Vietnamese or English, running entirely on your own computer. Drop in a file, type what you need, and get a new Excel file back. The original file is never modified.
+A desktop app that answers questions about your Excel and CSV files in Vietnamese or English, running entirely on your own computer. Drop in a file and type what you need. Questions are answered in the chat, and requests for data come back as a new Excel file. The original file is never modified.
 
 - **Private:** the AI model runs locally. Your data never leaves the machine.
 - **One installer:** `llama-server` and the libraries it needs are bundled. No Python, Node.js or Ollama required.
+- **Knows when a file is not needed:** a question gets an answer and a few comments next to the figures, with an **Export to Excel** button if you want a file. The app calculates every figure; sentences containing a number that is not in the result are dropped.
+- **Handles large workbooks:** when a workbook has too many sheets for the AI to read at once, it first picks the sheets it needs and tells you which ones it used.
 - **Works offline:** the AI model (Gemma 4 E4B, 5 GB) is downloaded once on first launch. The download resumes if interrupted and is verified with SHA-256.
 
 ![AskSheet answering "Total revenue in December by branch" with a table, a new Excel file and the SQL it ran](docs/images/answer.png)
@@ -42,7 +44,15 @@ Place the `.gguf` model file next to the app (or in a `models` subfolder), or ch
 
 ### Thinking mode
 
-The AI can think before it answers, which takes much longer. This is off by default. Turn it on under **Settings → AI model**.
+The AI can think before it answers, which takes much longer. This is off by default. Turn it on with the **Thinking** button below the chat box or under **Settings → AI model**.
+
+### Type of result
+
+Choose below the chat box:
+
+- **Automatic** (default): the AI decides whether to answer in the chat or create a file.
+- **Analysis only:** never creates a file. You can still click **Export to Excel**.
+- **Analysis + file:** comments in the chat and creates an Excel file every time.
 
 ### Using a different model
 
@@ -100,7 +110,9 @@ src-tauri/
   src/db.rs             DuckDB, safe column names, SQL checks
   src/llm.rs            Prompts and model calls
   src/analysis.rs       Computed summaries for analysis requests
-  src/pipeline.rs       Question → SQL → one automatic repair → new file
+  src/sheets.rs         Picks the sheets to use in large workbooks
+  src/delivery.rs       Answer in the chat or create a file
+  src/pipeline.rs       Question → SQL → one automatic repair → answer or new file
   src/commands.rs       Commands called by the interface
 scripts/fetch-sidecar.mjs    Downloads llama-server (pinned version and SHA-256)
 .github/workflows/build.yml  Tests, builds for Windows, tag and release
@@ -112,7 +124,7 @@ Every push to `main` runs the tests, builds the Windows installers, then creates
 
 The version is the `<major>.<minor>` from `package.json` plus the workflow run number, for example `v0.1.27`. To move to `0.2.x`, change `version` in `package.json`. To push without releasing, add `[skip ci]` to the commit message.
 
-The release notes list every commit since the previous release, so write commit titles that make sense to users.
+The release notes list every commit since the previous release, so write commit titles that make sense to users. The app shows the same list when it offers the update.
 
 ## License
 

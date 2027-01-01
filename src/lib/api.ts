@@ -38,10 +38,14 @@ export interface QueryResult {
   repaired: boolean
   /** Có giá trị khi đây là kết quả phân tích. */
   analyzedSheet: string | null
+  /** Câu trả lời hoặc nhận xét do AI viết từ bảng số. */
   comments: string[]
   tables: TablePreview[]
   /** Sheet đã bị bỏ dòng tổng cộng trước khi tính. */
   trimmedSheets: string[]
+  /** Sheet đã lấy số liệu, khi file có nhiều Sheet. Đoạn chat lưu từ bản cũ không có trường này. */
+  sourceSheets?: string[]
+  /** null khi trả lời ngay trong chat; người dùng vẫn xuất ra sau được. */
   file: FileInfo | null
 }
 
@@ -58,6 +62,9 @@ export interface ModelStatus {
 }
 
 export type EngineStatus = { state: 'stopped' | 'starting' | 'ready' } | { state: 'failed'; detail: string }
+/** auto: app và AI tự chọn; answer: chỉ trả lời; file: vừa trả lời vừa tạo file. */
+export type AnswerMode = 'auto' | 'answer' | 'file'
+
 export type Step = 'reading' | 'thinking' | 'repairing' | 'querying' | 'calculating' | 'commenting' | 'exporting'
 
 export interface ModelProgress {
@@ -75,8 +82,16 @@ export const api = {
   chooseModel: (path: string) => invoke<void>('choose_model', { path }),
   useDefaultModel: () => invoke<void>('use_default_model'),
   inspectFile: (path: string) => invoke<FileInfo>('inspect_file', { path }),
-  runQuery: (taskId: string, path: string, question: string, previous: PreviousQuestion[]) =>
-    invoke<QueryResult>('run_query', { taskId, path, question, previous }),
+  runQuery: (taskId: string, path: string, question: string, previous: PreviousQuestion[], mode: AnswerMode) =>
+    invoke<QueryResult>('run_query', { taskId, path, question, previous, mode }),
+  exportAnswer: (path: string, question: string, result: QueryResult) =>
+    invoke<FileInfo>('export_answer', {
+      path,
+      question,
+      sql: result.sql,
+      comments: result.comments,
+      analyzed: result.analyzedSheet !== null,
+    }),
   cancelQuery: () => invoke<void>('cancel_query'),
   openFile: (path: string) => invoke<void>('open_file', { path }),
   setLanguage: (language: string) => invoke<void>('set_language', { language }),

@@ -8,11 +8,12 @@ import Icon from './Icon.vue'
 const props = defineProps<{ step: Step; analyzing?: boolean }>()
 const { engine } = useSidecarStatus()
 
-const order = computed<Step[]>(() =>
-  props.analyzing
-    ? ['reading', 'calculating', 'commenting', 'exporting']
-    : ['reading', 'thinking', 'querying', 'exporting'],
-)
+/** Chưa biết sẽ trả lời trong chat hay tạo file, nên bước cuối chỉ hiện khi tới nơi. */
+const order = computed<Step[]>(() => {
+  if (props.analyzing) return ['reading', 'calculating', 'commenting', ...(props.step === 'exporting' ? [props.step] : [])]
+  const last = props.step === 'commenting' || props.step === 'exporting' ? [props.step] : []
+  return ['reading', 'thinking', 'querying', ...last]
+})
 const current = computed(() => order.value.indexOf(props.step === 'repairing' ? 'thinking' : props.step))
 const label = (step: Step) =>
   step === 'thinking' && props.step === 'repairing' ? t.steps.repairing : t.steps[step]

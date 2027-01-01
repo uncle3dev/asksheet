@@ -1,6 +1,7 @@
 import { computed, reactive } from 'vue'
 import { errorText, t } from '../i18n'
 import { api, on, toAppError, type FileInfo } from '../lib/api'
+import { useAnswerMode } from './useAnswerMode'
 import { useChats, type Chat, type Source, type Turn } from './useChats'
 import { useNotify } from './useNotify'
 
@@ -20,6 +21,7 @@ const isRunning = (chat: Chat) => chat.turns.some((turn) => turn.status === 'run
 export function useChat() {
   const { chats, current, save } = useChats()
   const { notify } = useNotify()
+  const { mode } = useAnswerMode()
 
   const turns = computed(() => current.value.turns)
   const running = computed(() => isRunning(current.value))
@@ -64,12 +66,17 @@ export function useChat() {
     turn.status = 'running'
     void save(chat)
     try {
-      const result = await api.runQuery(turn.id, file.path, turn.question, previousOf(chat, turn, file))
+      const result = await api.runQuery(turn.id, file.path, turn.question, previousOf(chat, turn, file), mode.value)
       turn.result = result
       turn.status = 'done'
       if (result.file && chat.original?.path === context) chat.latest = result.file
-      const body = result.file ? t.notify.doneBody(result.file.name) : t.notify.emptyBody
-      void notify(result.file ? 'success' : 'info', t.notify.doneTitle, body)
+      const found = result.tables.some((table) => table.rowCount > 0)
+      const body = result.file
+        ? t.notify.doneBody(result.file.name)
+        : found
+          ? (result.comments[0] ?? t.notify.answered)
+          : t.notify.emptyBody
+      void notify(found ? 'success' : 'info', t.notify.doneTitle, body)
     } catch (error) {
       const failure = toAppError(error)
       if (failure.code === 'cancelled') {
@@ -84,5 +91,24 @@ export function useChat() {
     await save(chat)
   }
 
-  return { turns, running, busy, isRunning, init, ask, choose, stop: api.cancelQuery }
+  /** Câu đã trả lời trong chat, giờ người dùng muốn có file Excel. */
+  async function exportFile(turn: Turn) {
+    if (busy.value || turn.exporting || !turn.file || !turn.result || turn.result.file) return
+    const chat = current.value
+    const context = chat.original?.path
+    turn.exporting = true
+    try {
+      const file = await api.exportAnswer(turn.file.path, turn.question, turn.result)
+      turn.result.file = file
+      if (chat.original?.path === context) chat.latest = file
+      void notify('success', t.notify.doneTitle, t.notify.doneBody(file.name))
+    } catch (error) {
+      void notify('error', t.notify.errorTitle, errorText(toAppError(error)))
+    } finally {
+      turn.exporting = false
+    }
+    await save(chat)
+  }
+
+  return { turns, running, busy, isRunning, init, ask, choose, exportFile, stop: api.cancelQuery }
 }

@@ -26,6 +26,9 @@ const SAMPLE_ROWS: usize = 3;
 const SAMPLE_CHARS: usize = 60;
 const DATE_HINT: &str = "ngày lưu dạng chữ dd/mm/yyyy, khi so sánh dùng try_strptime({}, '%d/%m/%Y')";
 
+/// Ngày thật bị lẫn vài ô chữ (vd dòng "Tổng") nên cả cột thành chữ, ngày được ghi dạng 2026-12-31.
+const MIXED_DATE_HINT: &str = "ngày lẫn chữ, khi so sánh dùng TRY_CAST({} AS DATE)";
+
 /// So sánh chữ không phân biệt hoa thường, có dấu hay không dấu.
 const MACROS: &str = "
 CREATE MACRO bo_dau(s) AS lower(replace(replace(strip_accents(trim(s::VARCHAR)), 'đ', 'd'), 'Đ', 'D'));
@@ -90,7 +93,7 @@ impl Column {
             ColumnType::Integer | ColumnType::Double if is_code(&self.name) => ColumnRole::Other,
             ColumnType::Integer | ColumnType::Double => ColumnRole::Measure,
             ColumnType::Date | ColumnType::Timestamp => ColumnRole::Date,
-            ColumnType::Text if self.hint == Some(DATE_HINT) => ColumnRole::Date,
+            ColumnType::Text if matches!(self.hint, Some(DATE_HINT | MIXED_DATE_HINT)) => ColumnRole::Date,
             ColumnType::Text if self.hint.is_none() => ColumnRole::Group,
             _ => ColumnRole::Other,
         }
@@ -99,6 +102,7 @@ impl Column {
     /// Biểu thức SQL đọc cột này như một ngày.
     pub fn date_sql(&self) -> String {
         match self.kind {
+            ColumnType::Text if self.hint == Some(MIXED_DATE_HINT) => format!("TRY_CAST(\"{}\" AS DATE)", self.alias),
             ColumnType::Text => format!("try_strptime(\"{}\", '%d/%m/%Y')", self.alias),
             _ => format!("\"{}\"", self.alias),
         }
@@ -188,6 +192,27 @@ pub struct QueryOutput {
     pub rows: Vec<Vec<Cell>>,
 }
 
+impl Table {
+    pub fn describe(&self, with_samples: bool) -> String {
+        let mut out = format!("Bảng {} (Sheet \"{}\", {} dòng)\n", self.alias, self.name, self.row_count);
+        for column in &self.columns {
+            out += &format!("  {} {} -- \"{}\"", column.alias, column.kind.sql(), column.name);
+            if let Some(hint) = column.hint {
+                out += &format!("; {}", hint.replace("{}", &column.alias));
+            }
+            out.push('\n');
+        }
+        if with_samples && !self.samples.is_empty() {
+            out += "  Dòng mẫu:\n";
+            for row in &self.samples {
+                out += &format!("  | {} |\n", row.join(" | "));
+            }
+        }
+        out.push('\n');
+        out
+    }
+}
+
 impl WorkbookDb {
     pub fn load(path: &Path, language: Language) -> Result<Self> {
         let stamp = Stamp::of(path)?;
@@ -224,38 +249,29 @@ impl WorkbookDb {
 
     /// Mô tả gửi cho AI: schema + 3 dòng mẫu, không gửi dữ liệu nào khác.
     pub fn schema_prompt(&self, with_samples: bool) -> String {
-        let mut out = String::new();
-        for table in &self.tables {
-            out += &format!("Bảng {} (Sheet \"{}\", {} dòng)\n", table.alias, table.name, table.row_count);
-            for column in &table.columns {
-                out += &format!("  {} {} -- \"{}\"", column.alias, column.kind.sql(), column.name);
-                if let Some(hint) = column.hint {
-                    out += &format!("; {}", hint.replace("{}", &column.alias));
-                }
-                out.push('\n');
-            }
-            if with_samples && !table.samples.is_empty() {
-                out += "  Dòng mẫu:\n";
-                for row in &table.samples {
-                    out += &format!("  | {} |\n", row.join(" | "));
-                }
-            }
-            out.push('\n');
-        }
-        out
+        self.tables.iter().map(|table| table.describe(with_samples)).collect()
+    }
+
+    /// Những Sheet mà câu SQL lấy dữ liệu.
+    pub fn used_tables(&self, sql: &str) -> Vec<&Table> {
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        parse(&conn, sql).map(|parsed| self.tables_in(&parsed)).unwrap_or_default()
+    }
+
+    fn tables_in(&self, parsed: &serde_json::Value) -> Vec<&Table> {
+        let mut names = HashSet::new();
+        collect_table_names(parsed, &mut names);
+        self.tables.iter().filter(|table| names.contains(&table.alias)).collect()
     }
 
     /// Những Sheet mà câu SQL có dùng và đã bị bỏ dòng tổng cộng khi nạp.
     pub fn trimmed_sheets(&self, sql: &str) -> Vec<String> {
-        let sql = sql.to_lowercase();
-        let words: HashSet<&str> = sql.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
-        let used = self.tables.iter().filter(|t| t.total_row_removed && words.contains(t.alias.as_str()));
-        used.map(|table| table.name.clone()).collect()
+        self.used_tables(sql).into_iter().filter(|t| t.total_row_removed).map(|t| t.name.clone()).collect()
     }
 
     pub fn query(&self, sql: &str) -> Result<QueryOutput> {
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        ensure_single_select(&conn, sql)?;
+        let parsed = ensure_single_select(&conn, sql)?;
         let error = |e: duckdb::Error| from_duckdb(&e.to_string());
 
         let mut statement = conn.prepare(sql).map_err(error)?;
@@ -270,7 +286,7 @@ impl WorkbookDb {
             rows.push(cells.collect::<duckdb::Result<Vec<_>>>().map_err(error)?);
         }
 
-        let titles = self.original_titles();
+        let titles = original_titles(&self.tables_in(&parsed));
         let columns = names
             .iter()
             .enumerate()
@@ -282,12 +298,12 @@ impl WorkbookDb {
             .collect();
         Ok(QueryOutput { columns, rows })
     }
+}
 
-    /// alias an toàn → tên cột gốc trong Excel.
-    fn original_titles(&self) -> HashMap<&str, &str> {
-        let columns = self.tables.iter().flat_map(|table| &table.columns);
-        columns.map(|column| (column.alias.as_str(), column.name.as_str())).collect()
-    }
+/// alias an toàn → tên cột gốc trong Excel. Chỉ xét Sheet đang dùng: Sheet khác có thể có cột trùng alias mà tên khác.
+fn original_titles<'a>(tables: &[&'a Table]) -> HashMap<&'a str, &'a str> {
+    let columns = tables.iter().flat_map(|table| &table.columns);
+    columns.map(|column| (column.alias.as_str(), column.name.as_str())).collect()
 }
 
 fn reserved_words(conn: &Connection) -> duckdb::Result<HashSet<String>> {
@@ -381,10 +397,11 @@ fn infer<'a>(cells: impl Iterator<Item = &'a Data>) -> ColumnType {
 
 /// Gợi ý cách đọc các cột chữ thật ra chứa số hoặc ngày. Không tự ý sửa dữ liệu.
 fn text_hint<'a>(cells: impl Iterator<Item = &'a Data>) -> Option<&'static str> {
-    let (mut total, mut numbers, mut dates) = (0, 0, 0);
+    let (mut total, mut numbers, mut dates, mut real_dates) = (0, 0, 0, 0);
     for cell in cells {
         let Some(text) = excel::cell_text(cell) else { continue };
         total += 1;
+        real_dates += usize::from(excel::cell_datetime(cell).is_some());
         numbers += usize::from(text.parse::<f64>().is_ok());
         dates += usize::from(NaiveDate::parse_from_str(&text, "%d/%m/%Y").is_ok());
     }
@@ -392,6 +409,8 @@ fn text_hint<'a>(cells: impl Iterator<Item = &'a Data>) -> Option<&'static str> 
         None
     } else if dates * 10 >= total * 9 {
         Some(DATE_HINT)
+    } else if real_dates * 2 >= total {
+        Some(MIXED_DATE_HINT)
     } else if numbers * 2 >= total {
         Some("lẫn số và chữ, khi tính toán dùng TRY_CAST({} AS DOUBLE)")
     } else {
@@ -428,7 +447,7 @@ fn to_value(cell: &Data, kind: ColumnType) -> Value {
 }
 
 /// Dùng chính parser của DuckDB: `json_serialize_sql` chỉ nhận câu SELECT.
-fn ensure_single_select(conn: &Connection, sql: &str) -> Result<()> {
+fn parse(conn: &Connection, sql: &str) -> Result<serde_json::Value> {
     let json: String = conn
         .query_row("SELECT json_serialize_sql(?::VARCHAR)::VARCHAR", params![sql], |row| row.get(0))
         .map_err(|e| from_duckdb(&e.to_string()))?;
@@ -438,9 +457,27 @@ fn ensure_single_select(conn: &Connection, sql: &str) -> Result<()> {
         let message = parsed["error_message"].as_str().unwrap_or("SQL could not be parsed");
         return Err(AppError::new("sql_failed").detail(message));
     }
+    Ok(parsed)
+}
+
+fn ensure_single_select(conn: &Connection, sql: &str) -> Result<serde_json::Value> {
+    let parsed = parse(conn, sql)?;
     match parsed["statements"].as_array().map(Vec::len) {
-        Some(1) => Ok(()),
+        Some(1) => Ok(parsed),
         _ => Err(AppError::new("sql_failed").detail("Exactly one SELECT statement is allowed")),
+    }
+}
+
+fn collect_table_names(node: &serde_json::Value, names: &mut HashSet<String>) {
+    match node {
+        serde_json::Value::Object(fields) => {
+            if fields.get("type").is_some_and(|kind| kind == "BASE_TABLE") {
+                names.extend(fields.get("table_name").and_then(|name| name.as_str()).map(str::to_lowercase));
+            }
+            fields.values().for_each(|value| collect_table_names(value, names));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| collect_table_names(item, names)),
+        _ => {}
     }
 }
 
@@ -679,6 +716,28 @@ mod tests {
     fn reports_trimmed_sheets_only_when_used() {
         assert_eq!(db().trimmed_sheets("SELECT * FROM Ban_Hang"), ["Bán hàng"]);
         assert!(db().trimmed_sheets("SELECT * FROM ban_hang_2").is_empty());
+        // Tên bảng nằm trong chuỗi hay tên cột thì không tính; nhiều câu và CTE thì vẫn tìm ra.
+        assert!(db().trimmed_sheets("SELECT 'ban_hang' AS ban_hang").is_empty());
+        let nested = "-- Tổng quan\nSELECT 1;\n\n-- Theo\nWITH x AS (SELECT * FROM ban_hang) SELECT * FROM x";
+        assert_eq!(db().trimmed_sheets(nested), ["Bán hàng"]);
+    }
+
+    #[test]
+    fn reads_dates_mixed_with_text() {
+        let day = |n: f64| Data::DateTime(calamine::ExcelDateTime::new(n, calamine::ExcelDateTimeType::DateTime, false));
+        let sheet = SheetData {
+            name: "S".into(),
+            headers: vec!["Ngày".into()],
+            rows: vec![vec![day(46_023.0)], vec![day(46_054.0)], vec![s("Tổng")]],
+            total_row_removed: false,
+        };
+        let stamp = Stamp { modified: None, len: 0 };
+        let db = WorkbookDb::build(Path::new("x.xlsx"), stamp, vec![sheet], Language::Vi).unwrap();
+        assert!(db.schema_prompt(false).contains("TRY_CAST(ngay AS DATE)"), "{}", db.schema_prompt(false));
+        let column = &db.tables[0].columns[0];
+        assert_eq!(column.role(), ColumnRole::Date);
+        let sql = format!("SELECT count(*) FROM s WHERE month({}) = 1", column.date_sql());
+        assert_eq!(db.query(&sql).unwrap().rows, [[Cell::Int(1)]]);
     }
 
     #[test]

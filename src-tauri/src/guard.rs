@@ -4,6 +4,7 @@
 
 use crate::{
     db::Table,
+    delivery::summarizes,
     text::{fold, Language},
 };
 
@@ -20,7 +21,7 @@ const CONCEPTS: [(&str, &str, &str, &[&str]); 7] = [
 ];
 
 /// Thứ mà câu SQL tự nhận là có, trong khi không cột nào trong file nói tới.
-pub fn missing_concept(sql: &str, question: &str, tables: &[Table], language: Language) -> Option<&'static str> {
+pub fn missing_concept(sql: &str, question: &str, tables: &[&Table], language: Language) -> Option<&'static str> {
     if gives_formula(question) {
         return None;
     }
@@ -36,6 +37,39 @@ pub fn missing_concept(sql: &str, question: &str, tables: &[Table], language: La
         })?;
         Some(language.pick(*vi, *en))
     })
+}
+
+/// Các Sheet có nói tới chỉ tiêu `concept` (tên do `missing_concept` trả về): Sheet mang tên đó trước, rồi tới Sheet nhiều dòng.
+pub fn tables_about<'a>(concept: &str, tables: &'a [Table]) -> Vec<&'a Table> {
+    let Some((.., words)) = CONCEPTS.iter().find(|(vi, en, ..)| [*vi, *en].contains(&concept)) else { return Vec::new() };
+    let about = |name: &str| words.iter().any(|word| has_words(&fold(name), word));
+    let mut found: Vec<(bool, &Table)> = tables
+        .iter()
+        .filter(|t| t.row_count > 0)
+        .map(|t| (about(&t.name), t))
+        .filter(|(named, t)| *named || t.columns.iter().any(|c| about(&c.name)))
+        .collect();
+    found.sort_by_key(|(named, t)| std::cmp::Reverse((*named, t.row_count)));
+    found.into_iter().map(|(_, table)| table).collect()
+}
+
+/// Cột được gọi tên trong câu hỏi, tên dài nhất trước: "theo đại lý bán" → cột "Đại lý bán".
+pub fn asked_column<'a>(question: &str, tables: &[&'a Table]) -> Option<&'a str> {
+    let question = fold(question);
+    let columns = tables.iter().flat_map(|t| &t.columns).filter(|c| {
+        let name = fold(&c.name);
+        ["theo", "theo tung", "tung", "moi", "by", "per", "each"].iter().any(|word| has_words(&question, &format!("{word} {name}")))
+    });
+    columns.max_by_key(|c| c.name.chars().count()).map(|c| c.alias.as_str())
+}
+
+/// Hỏi "... theo đại lý" mà AI chỉ đếm ra một con số tổng, không chia nhóm.
+pub fn forgot_grouping(sql: &str, question: &str, rows: usize) -> bool {
+    let (sql, question) = (sql.to_lowercase(), fold(question));
+    rows == 1
+        && summarizes(&sql)
+        && !has_words(&sql, "group by")
+        && ["theo", "tung", "moi", "per", "by", "each"].iter().any(|word| has_words(&question, word))
 }
 
 /// Người dùng tự nêu cách tính, vd: "chi phí = 70% doanh thu".
@@ -69,12 +103,44 @@ mod tests {
     use super::*;
     use crate::db::WorkbookDb;
 
+    #[test]
+    fn finds_the_sheets_and_columns_a_question_is_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.xlsx");
+        let mut book = rust_xlsxwriter::Workbook::new();
+        for (name, headers) in [("Xuất", ["Chi nhánh", "Giá bán"]), ("Báo cáo", ["Chi nhánh", "Tồn kho"]), ("DATA_TỒN", ["Đại lý", "Đại lý bán"])] {
+            let sheet = book.add_worksheet().set_name(name).unwrap();
+            for (c, header) in headers.iter().enumerate() {
+                sheet.write(0, c as u16, *header).unwrap();
+                sheet.write(1, c as u16, "a").unwrap();
+            }
+        }
+        book.save(&path).unwrap();
+        let db = WorkbookDb::load(&path, Language::Vi).unwrap();
+        let names: Vec<_> = tables_about("tồn kho", &db.tables).iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["DATA_TỒN", "Báo cáo"]);
+        let all: Vec<_> = db.tables.iter().collect();
+        assert_eq!(asked_column("bao nhiêu xe theo đại lý bán", &all), Some("dai_ly_ban"));
+        assert_eq!(asked_column("bao nhiêu xe theo màu", &all), None);
+    }
+
+    #[test]
+    fn notices_a_total_where_groups_were_asked_for() {
+        let total = "SELECT COUNT(*) FROM crm";
+        assert!(forgot_grouping(total, "bao nhiêu xe theo đại lý bán", 1));
+        assert!(forgot_grouping(total, "how many bikes per dealer", 1));
+        assert!(!forgot_grouping(total, "bao nhiêu xe đã bán", 1));
+        assert!(!forgot_grouping("SELECT dai_ly, COUNT(*) FROM crm GROUP BY 1", "số xe theo đại lý", 1));
+        assert!(!forgot_grouping("SELECT ten FROM crm", "tìm khách theo số điện thoại 0912", 1));
+    }
+
     fn check(headers: &str, sql: &str) -> Option<&'static str> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Bán hàng.csv");
         let row = headers.split(',').map(|_| "1").collect::<Vec<_>>().join(",");
         std::fs::write(&path, format!("{headers}\n{row}\n")).unwrap();
-        missing_concept(sql, "câu hỏi", &WorkbookDb::load(&path, Language::Vi).unwrap().tables, Language::Vi)
+        let db = WorkbookDb::load(&path, Language::Vi).unwrap();
+        missing_concept(sql, "câu hỏi", &db.tables.iter().collect::<Vec<_>>(), Language::Vi)
     }
 
     #[test]

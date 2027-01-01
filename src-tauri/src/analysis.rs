@@ -7,6 +7,7 @@ use crate::{
     db::{Cell, ColumnRole, QueryOutput, Table, WorkbookDb},
     error::Result,
     text::{fold, mentions_blanks, Language},
+    sheets::is_unnamed,
 };
 
 const MAX_MEASURES: usize = 4;
@@ -59,6 +60,10 @@ pub fn compute(db: &WorkbookDb, question: &str) -> Result<Option<Analysis>> {
     let total_of = |name: &str| format!("{} {name}", t("Tổng", "Total"));
 
     let mut measures: Vec<_> = table.columns.iter().filter(|c| c.role() == ColumnRole::Measure).collect();
+    // Cột không có tiêu đề thì không ai biết con số đó là gì, chỉ dùng khi không còn cột nào khác.
+    if measures.iter().any(|c| !is_unnamed(&c.name)) {
+        measures.retain(|c| !is_unnamed(&c.name));
+    }
     measures.sort_by_key(|c| (!mentioned(&question, &c.name), measure_rank(&c.name)));
     measures.truncate(MAX_MEASURES);
     // Đơn giá, tỷ lệ... cộng lại thì vô nghĩa nên chỉ lấy trung bình.
@@ -154,6 +159,36 @@ pub fn compute(db: &WorkbookDb, question: &str) -> Result<Option<Analysis>> {
         return Ok(None);
     }
     Ok(Some(Analysis { sheet: table.name.clone(), sections, facts, language }))
+}
+
+impl QueryOutput {
+    /// Bảng dưới dạng chữ cho AI đọc, số đã định dạng sẵn để AI chép nguyên.
+    pub fn as_text(&self, language: Language) -> String {
+        let names: Vec<_> = self.columns.iter().map(|c| c.name.as_str()).collect();
+        let mut out = names.join(" | ") + "\n";
+        for row in &self.rows {
+            let cells = row.iter().map(|cell| match cell {
+                Cell::Null => empty_group(language).into(),
+                // Năm, mã số: để nguyên, "2.026" là sai.
+                Cell::Int(value) if (1900..2100).contains(value) => value.to_string(),
+                _ => show(cell, language),
+            });
+            out += &(cells.collect::<Vec<_>>().join(" | ") + "\n");
+        }
+        out
+    }
+}
+
+/// Câu trả lời AI viết từ một bảng kết quả: bỏ câu có số không nằm trong bảng hay câu hỏi.
+pub fn trusted_answer(reply: &str, table: &str, question: &str, rows: usize) -> Vec<String> {
+    let known: HashSet<String> = numbers(table).chain(numbers(question)).chain([rows.to_string()]).collect();
+    let has_blanks = mentions_blanks(table) || mentions_blanks(question);
+    let lines = reply.lines().map(|line| line.trim().trim_start_matches(['-', '*', '•', '#']).trim().replace("**", ""));
+    let trusted = lines.filter(|line| {
+        !line.is_empty() && numbers(line).all(|n| known.contains(&n)) && (has_blanks || !mentions_blanks(line))
+    });
+    // Chỉ có một con số thì mọi câu sau câu đầu đều là lời thừa.
+    trusted.take(if rows == 1 { 1 } else { 5 }).collect()
 }
 
 impl Analysis {
@@ -274,7 +309,7 @@ fn mentioned(question: &str, title: &str) -> bool {
 }
 
 /// Tìm cụm từ theo ranh giới từ, để "loai" không khớp với "loaibo".
-fn contains_words(text: &str, phrase: &str) -> bool {
+pub fn contains_words(text: &str, phrase: &str) -> bool {
     !phrase.is_empty()
         && text.match_indices(phrase).any(|(at, _)| {
             let before = text[..at].chars().next_back();
@@ -499,6 +534,16 @@ mod tests {
                 assert!(kept.iter().any(|c| c == "North 400."));
             }
         }
+    }
+
+    #[test]
+    fn keeps_only_answers_backed_by_the_table() {
+        let table = "Chi nhánh | Doanh thu\nHà Nội | 1.200.000\nHuế | 300.000\n";
+        let reply = "Hà Nội bán cao nhất với **1.200.000**.\n\n- Gấp 4 lần Huế.\nCả 2 chi nhánh đều có doanh thu trong tháng 12.\nCó ô trống.";
+        assert_eq!(
+            trusted_answer(reply, table, "chi nhánh nào cao nhất tháng 12", 2),
+            ["Hà Nội bán cao nhất với 1.200.000.", "Cả 2 chi nhánh đều có doanh thu trong tháng 12."]
+        );
     }
 
     #[test]

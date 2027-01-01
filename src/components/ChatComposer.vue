@@ -3,6 +3,7 @@ import { computed, nextTick, useTemplateRef, watch } from 'vue'
 import { useChat } from '../composables/useChat'
 import { useFileContext } from '../composables/useFileContext'
 import { t } from '../i18n'
+import ComposerOptions from './ComposerOptions.vue'
 import FileChips from './FileChips.vue'
 import Icon from './Icon.vue'
 
@@ -73,5 +74,6 @@ defineExpose({ focus: () => input.value?.focus() })
       </button>
     </div>
   </div>
+  <ComposerOptions />
   <p class="mt-2 text-center text-xs text-muted">{{ t.composer.hint }}</p>
 </template>

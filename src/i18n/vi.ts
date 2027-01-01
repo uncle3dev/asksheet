@@ -78,6 +78,15 @@ export const vi = {
     stop: 'Dừng',
     busyElsewhere: 'Đang xử lý ở một đoạn chat khác',
     hint: 'Enter để gửi, Shift + Enter để xuống dòng',
+    thinkingOn: 'Thinking: bật',
+    thinkingOff: 'Thinking: tắt',
+    mode: 'Kiểu kết quả',
+    modes: { auto: 'Tự động', answer: 'Chỉ phân tích', file: 'Phân tích + tạo file' },
+    modeHints: {
+      auto: 'AI tự chọn theo câu hỏi',
+      answer: 'Phân tích ngay trong chat, không tạo file Excel',
+      file: 'Phân tích trong chat và tạo luôn file Excel',
+    },
   },
 
   picker: {
@@ -116,7 +125,7 @@ export const vi = {
     repairing: 'Câu SQL chưa đúng, AI đang tự sửa lại…',
     querying: 'Đang chạy DuckDB & lọc dữ liệu…',
     calculating: 'Đang tính các bảng tổng hợp…',
-    commenting: 'AI đang viết nhận xét…',
+    commenting: 'AI đang đọc kết quả & viết câu trả lời…',
     exporting: 'Đang xuất file Excel mới…',
     waitingEngine: 'AI đang khởi động, yêu cầu sẽ chạy ngay khi sẵn sàng.',
   } satisfies Record<Step | 'waitingEngine', string>,
@@ -126,10 +135,16 @@ export const vi = {
     analyzed: (sheet: string) => `Phân tích Sheet "${sheet}"`,
     aiNote: 'Bảng số do app tính trực tiếp từ file. Nhận xét do AI viết, bạn nên đọc lại trước khi dùng.',
     empty: 'Không có dòng nào khớp với yêu cầu, nên không tạo file mới. Bạn thử diễn đạt lại hoặc nới điều kiện lọc nhé.',
+    answerNote: 'Số trong bảng do app tính trực tiếp từ file. Phần chữ do AI viết, bạn nên đối chiếu với bảng.',
+    exportFile: 'Xuất ra Excel',
+    exporting: 'Đang xuất…',
+    sources: (sheets: string[]) => `Lấy từ Sheet ${sheets.map((name) => `"${name}"`).join(', ')}.`,
     trimmed: (sheets: string[]) =>
       `Đã bỏ dòng tổng cộng ở cuối Sheet ${sheets.map((name) => `"${name}"`).join(', ')} để không bị cộng hai lần.`,
     repaired: 'AI đã tự sửa câu SQL một lần.',
-    preview: (shown: string, total: string) => `Xem trước ${shown} trên ${total} dòng. File Excel có đầy đủ.`,
+    previewNoFile: (shown: string, total: string) =>
+      `Đang hiện ${shown} trên ${total} dòng. Bấm "Xuất ra Excel" để có đầy đủ.`,
+    preview: (shown: string, total: string) => `Đang hiện ${shown} trên ${total} dòng. File Excel có đầy đủ.`,
     open: 'Mở file',
     reveal: 'Mở thư mục',
     showSql: 'Xem SQL đã chạy',
@@ -142,6 +157,7 @@ export const vi = {
     doneTitle: 'Đã xử lý xong',
     doneBody: (file: string) => `Đã tạo file ${file}`,
     emptyBody: 'Không có dòng nào khớp với yêu cầu.',
+    answered: 'Đã có câu trả lời.',
     errorTitle: 'Chưa xử lý được',
     modelReady: 'AI đã tải xong, bạn có thể bắt đầu dùng AskSheet.',
   },
@@ -171,7 +187,7 @@ export const viErrors: ErrorTexts = {
   engine_failed: 'AI không khởi động được. Bạn thử bấm "Khởi động lại", hoặc đóng bớt ứng dụng khác để giải phóng RAM.',
   engine_stopped: 'AI chưa chạy. Bạn bấm "Khởi động lại" ở góc trên nhé.',
   llm_failed: 'AI không trả lời được yêu cầu này. Bạn thử lại nhé.',
-  prompt_too_long: 'File có quá nhiều cột hoặc Sheet nên AI không đọc hết được. Bạn thử tách bớt Sheet ra file riêng nhé.',
+  prompt_too_long: 'Sheet cần dùng có quá nhiều cột nên AI không đọc hết được. Bạn thử bỏ bớt cột không cần rồi hỏi lại nhé.',
   cannot_answer: ({ reason }) =>
     `AI chưa tìm được dữ liệu phù hợp trong file${reason ? `: ${reason.replace(/\.$/, '')}` : ''}. Bạn thử nêu rõ tên cột và con số cần tính nhé.`,
   sql_column: ({ name }) =>

@@ -13,7 +13,7 @@ import TechnicalDetail from './TechnicalDetail.vue'
 
 defineProps<{ turn: Turn }>()
 const { show } = useToast()
-const { busy, choose } = useChat()
+const { busy, choose, exportFile } = useChat()
 const { fileOf } = useFileContext()
 
 const sources = [
@@ -82,8 +82,17 @@ async function run(action: (path: string) => Promise<void>, path: string) {
         </ul>
         <p class="text-sm text-muted">{{ t.result.aiNote }}</p>
       </template>
-      <p v-else-if="turn.result.file">{{ t.result.done(formatCount(turn.result.tables[0]!.rowCount)) }}</p>
-      <p v-else>{{ t.result.empty }}</p>
+      <p v-else-if="!turn.result.tables[0]?.rowCount">{{ t.result.empty }}</p>
+      <template v-else-if="turn.result.comments.length">
+        <div class="space-y-1.5 leading-relaxed select-text">
+          <p v-for="line in turn.result.comments" :key="line">{{ line }}</p>
+        </div>
+        <p class="text-sm text-muted">{{ t.result.answerNote }}</p>
+      </template>
+      <p v-else>{{ t.result.done(formatCount(turn.result.tables[0].rowCount)) }}</p>
+      <p v-if="!turn.result.analyzedSheet && turn.result.sourceSheets?.length" class="text-sm text-muted">
+        {{ t.result.sources(turn.result.sourceSheets) }}
+      </p>
       <p v-if="turn.result.trimmedSheets.length" class="text-sm text-muted">
         {{ t.result.trimmed(turn.result.trimmedSheets) }}
       </p>
@@ -92,7 +101,12 @@ async function run(action: (path: string) => Promise<void>, path: string) {
         <h3 v-if="table.title" class="pt-1 text-sm font-semibold">{{ table.title }}</h3>
         <ResultTable v-if="table.rowCount > 0" :table="table" />
         <p v-if="table.rows.length < table.rowCount" class="text-sm text-muted">
-          {{ t.result.preview(formatCount(table.rows.length), formatCount(table.rowCount)) }}
+          {{
+            (turn.result.file ? t.result.preview : t.result.previewNoFile)(
+              formatCount(table.rows.length),
+              formatCount(table.rowCount),
+            )
+          }}
         </p>
       </section>
 
@@ -117,6 +131,15 @@ async function run(action: (path: string) => Promise<void>, path: string) {
           <Icon name="folder" />{{ t.result.reveal }}
         </button>
       </div>
+
+      <button
+        v-else-if="turn.file && turn.result.tables.some((table) => table.rowCount > 0)"
+        class="flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken disabled:opacity-50"
+        :disabled="busy || turn.exporting"
+        @click="exportFile(turn)"
+      >
+        <Icon name="sheet" class="text-brand" />{{ turn.exporting ? t.result.exporting : t.result.exportFile }}
+      </button>
 
       <TechnicalDetail
         :label="t.result.showSql"

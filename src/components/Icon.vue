@@ -15,6 +15,7 @@ const paths = {
   plus: 'M12 5v14M5 12h14',
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
   sidebar: 'M3 4h18v16H3zM9 4v16',
+  bulb: 'M9 18h6M10 21h4M8.5 15a6 6 0 1 1 7 0c-.6.5-.5 1.5-.5 3H9c0-1.5.1-2.5-.5-3z',
   close: 'm6 6 12 12M18 6 6 18',
 }
 defineProps<{ name: keyof typeof paths }>()
